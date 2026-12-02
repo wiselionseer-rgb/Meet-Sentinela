@@ -17,6 +17,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Volume2,
   X,
@@ -54,6 +55,7 @@ import { VideoTile } from './VideoTile';
 import { SecurityPanel } from './SecurityPanel';
 import { ChatPanel } from './ChatPanel';
 import { Whiteboard } from './Whiteboard';
+import { MediaSettingsModal } from './MediaSettingsModal';
 
 interface CallRoomProps {
   roomId: string;
@@ -99,8 +101,14 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const [localDisplayStream, setLocalDisplayStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedAudioId, setSelectedAudioId] = useState<string>(config.audioDeviceId || '');
+  const [selectedOutputId, setSelectedOutputId] = useState<string>('');
+  const [selectedVideoId, setSelectedVideoId] = useState<string>(config.videoDeviceId || '');
+  const [outputVolume, setOutputVolume] = useState<number>(1);
   const [deviceMenu, setDeviceMenu] = useState<'audio' | 'video' | null>(null);
+  const [mediaSettingsOpen, setMediaSettingsOpen] = useState(false);
 
   // Panels & overlays
   const [activeSidePanel, setActiveSidePanel] = useState<'none' | 'chat' | 'security'>('none');
@@ -312,76 +320,154 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     [replaceOutgoingTracks]
   );
 
-  // 1. Initialize local camera/mic, Screen Wake Lock, Capture Guard, and WebSocket signaling
+  const refreshMediaDevices = useCallback(async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput');
+      const outputs = devices.filter((d) => d.kind === 'audiooutput');
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      setAudioDevices(inputs);
+      setAudioOutputDevices(outputs);
+      setVideoDevices(cams);
+
+      const currentAudioTrack = rawCameraStreamRef.current?.getAudioTracks()[0];
+      const currentVideoTrack = rawCameraStreamRef.current?.getVideoTracks()[0];
+      const activeAudioId = currentAudioTrack?.getSettings()?.deviceId;
+      const activeVideoId = currentVideoTrack?.getSettings()?.deviceId;
+      if (activeAudioId) setSelectedAudioId(activeAudioId);
+      else if (inputs[0]?.deviceId) setSelectedAudioId((prev) => prev || inputs[0].deviceId);
+      if (activeVideoId) setSelectedVideoId(activeVideoId);
+      else if (cams[0]?.deviceId) setSelectedVideoId((prev) => prev || cams[0].deviceId);
+    } catch {
+      // ignore enumeration failures
+    }
+  }, []);
+
+  // Keep device lists synced whenever headsets/microphones/webcams are plugged or unplugged
+  useEffect(() => {
+    const onDeviceChange = () => {
+      refreshMediaDevices();
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+    };
+  }, [refreshMediaDevices]);
+
+  // 1. Initialize local camera/mic (with automatic audio-only fallback when PC has no webcam), Wake Lock, Capture Guard, and WebSocket signaling
   useEffect(() => {
     let mounted = true;
     const releaseWakeLock = acquireWakeLock();
 
     const init = async () => {
-      // Acquire local media respecting front/rear facingMode chosen on PreJoin
-      try {
-        const openInitialMedia = async (exactFacing: boolean) => {
-          return navigator.mediaDevices.getUserMedia({
-            audio: config.audioDeviceId ? { deviceId: { exact: config.audioDeviceId } } : true,
-            video: {
-              ...(config.videoDeviceId
-                ? { deviceId: { exact: config.videoDeviceId } }
-                : {
-                    facingMode: exactFacing
-                      ? { exact: config.facingMode || 'user' }
-                      : { ideal: config.facingMode || 'user' },
-                  }),
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-          });
-        };
+      let initialCamReady = config.camEnabled;
+      let initialMicReady = config.micEnabled;
 
-        let stream: MediaStream;
+      const openInitialMedia = async (exactFacing: boolean, wantAudio: boolean, wantVideo: boolean) => {
+        return navigator.mediaDevices.getUserMedia({
+          audio: wantAudio ? (config.audioDeviceId ? { deviceId: { exact: config.audioDeviceId } } : true) : false,
+          video: wantVideo
+            ? {
+                ...(config.videoDeviceId
+                  ? { deviceId: { exact: config.videoDeviceId } }
+                  : {
+                      facingMode: exactFacing
+                        ? { exact: config.facingMode || 'user' }
+                        : { ideal: config.facingMode || 'user' },
+                    }),
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              }
+            : false,
+        });
+      };
+
+      try {
+        let stream: MediaStream | null = null;
         try {
-          stream = await openInitialMedia(!config.videoDeviceId && config.facingMode === 'environment');
+          stream = await openInitialMedia(!config.videoDeviceId && config.facingMode === 'environment', true, true);
         } catch {
-          stream = await openInitialMedia(false);
+          try {
+            stream = await openInitialMedia(false, true, true);
+          } catch {
+            // Desktop without webcam or busy camera -> immediately fall back to AUDIO-ONLY so host can speak!
+            try {
+              stream = await openInitialMedia(false, true, false);
+              initialCamReady = false;
+              if (mounted) {
+                setCamEnabled(false);
+                pushToast(
+                  'info',
+                  'Microfone conectado (sem webcam)',
+                  'Nenhuma câmera foi encontrada, mas seu áudio está pronto. Use Áudio e Vídeo para testar.'
+                );
+              }
+            } catch {
+              // Last fallback: video-only if mic failed
+              stream = await openInitialMedia(false, false, true);
+              initialMicReady = false;
+              if (mounted) {
+                setMicEnabled(false);
+                pushToast(
+                  'warn',
+                  'Microfone não detectado',
+                  'Abra Áudio e Vídeo na barra inferior para escolher ou ativar seu microfone.'
+                );
+              }
+            }
+          }
         }
 
         if (!mounted) {
-          stream.getTracks().forEach((t) => t.stop());
+          stream?.getTracks().forEach((t) => t.stop());
           return;
         }
-        stream.getAudioTracks().forEach((t) => {
-          t.enabled = config.micEnabled;
-        });
-        stream.getVideoTracks().forEach((t) => {
-          t.enabled = config.camEnabled;
-        });
-        rawCameraStreamRef.current = stream;
 
-        const videoTrack = stream.getVideoTracks()[0];
-        const settings = videoTrack?.getSettings();
-        if (settings?.facingMode === 'environment') {
-          setFacingMode('environment');
-        }
+        if (stream) {
+          stream.getAudioTracks().forEach((t) => {
+            t.enabled = config.micEnabled;
+          });
+          stream.getVideoTracks().forEach((t) => {
+            t.enabled = config.camEnabled;
+          });
+          rawCameraStreamRef.current = stream;
 
-        if (config.blurEnabled && stream.getVideoTracks().length > 0) {
-          const proc = createVideoProcessor(stream);
-          proc.setMode('blur');
-          processorRef.current = proc;
-          outgoingStreamRef.current = proc.outputStream;
-          setLocalDisplayStream(proc.outputStream);
-        } else {
-          outgoingStreamRef.current = stream;
-          setLocalDisplayStream(stream);
-        }
+          const videoTrack = stream.getVideoTracks()[0];
+          const settings = videoTrack?.getSettings();
+          if (settings?.facingMode === 'environment') {
+            setFacingMode('environment');
+          }
 
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        if (mounted) {
-          setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
-          setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+          if (config.blurEnabled && stream.getVideoTracks().length > 0) {
+            const proc = createVideoProcessor(stream);
+            proc.setMode('blur');
+            processorRef.current = proc;
+            outgoingStreamRef.current = proc.outputStream;
+            setLocalDisplayStream(proc.outputStream);
+          } else {
+            outgoingStreamRef.current = stream;
+            setLocalDisplayStream(stream);
+          }
         }
       } catch {
-        // Proceed in listen/view-only mode if hardware unavailable
+        // Proceed in listen/view-only mode if both mic and camera are unavailable; user can activate anytime in Audio & Video settings
         rawCameraStreamRef.current = null;
         outgoingStreamRef.current = null;
+        initialCamReady = false;
+        initialMicReady = false;
+        if (mounted) {
+          setCamEnabled(false);
+          setMicEnabled(false);
+          pushToast(
+            'warn',
+            'Microfone e câmera não ativados',
+            'Clique em Áudio e Vídeo na barra inferior para selecionar e testar seus dispositivos.'
+          );
+        }
+      } finally {
+        if (mounted) {
+          await refreshMediaDevices();
+        }
       }
 
       // Generate ephemeral ECDH P-256 identity keypair
@@ -403,8 +489,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
               hostToken: getHostToken(roomId),
               audit: config.audit,
               publicKeyJwk: cryptoIdentity?.publicKeyJwk,
-              micEnabled: config.micEnabled,
-              camEnabled: config.camEnabled,
+              micEnabled: initialMicReady,
+              camEnabled: initialCamReady,
               blurEnabled: config.blurEnabled,
             })
           );
@@ -762,7 +848,73 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   }, [chatMessages]);
 
   // ---------- Interactive Call Controls ----------
-  const handleToggleMic = () => {
+  const handleSwitchDevice = async (kind: 'audio' | 'video', deviceId: string) => {
+    setDeviceMenu(null);
+    try {
+      const constraint: MediaStreamConstraints =
+        kind === 'audio'
+          ? { audio: deviceId ? { deviceId: { exact: deviceId } } : true, video: false }
+          : {
+              video: deviceId
+                ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+                : { width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            };
+      const stream = await navigator.mediaDevices.getUserMedia(constraint);
+      const newTrack = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
+      if (!newTrack) {
+        throw new Error(kind === 'audio' ? 'Microfone não encontrado.' : 'Câmera não encontrada.');
+      }
+
+      let raw = rawCameraStreamRef.current;
+      if (!raw) {
+        raw = new MediaStream();
+        rawCameraStreamRef.current = raw;
+      }
+      const oldTracks = kind === 'audio' ? raw.getAudioTracks() : raw.getVideoTracks();
+      oldTracks.forEach((t) => {
+        raw!.removeTrack(t);
+        t.stop();
+      });
+
+      newTrack.enabled = true;
+      raw.addTrack(newTrack);
+
+      const resolvedId = newTrack.getSettings()?.deviceId || deviceId;
+      if (kind === 'audio') {
+        setSelectedAudioId(resolvedId);
+        setMicEnabled(true);
+        sendWs({ type: 'media:state', micEnabled: true });
+      } else {
+        setSelectedVideoId(resolvedId);
+        setCamEnabled(true);
+        sendWs({ type: 'media:state', camEnabled: true });
+      }
+
+      applyVideoMode(blurEnabled, shieldActive, screenStreamRef.current);
+      await refreshMediaDevices();
+    } catch {
+      const msg =
+        kind === 'audio'
+          ? 'Não foi possível ativar o microfone. Verifique a permissão no navegador.'
+          : 'Nenhuma webcam disponível ou permissão bloqueada.';
+      pushToast('warn', msg);
+      throw new Error(msg);
+    }
+  };
+
+  const handleToggleMic = async () => {
+    const hasLiveAudio = Boolean(
+      rawCameraStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live')
+    );
+    if (!micEnabled && !hasLiveAudio) {
+      try {
+        await handleSwitchDevice('audio', selectedAudioId);
+      } catch {
+        setMediaSettingsOpen(true);
+      }
+      return;
+    }
     const next = !micEnabled;
     setMicEnabled(next);
     rawCameraStreamRef.current?.getAudioTracks().forEach((t) => {
@@ -774,7 +926,18 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     sendWs({ type: 'media:state', micEnabled: next });
   };
 
-  const handleToggleCam = () => {
+  const handleToggleCam = async () => {
+    const hasLiveVideo = Boolean(
+      rawCameraStreamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')
+    );
+    if (!camEnabled && !hasLiveVideo) {
+      try {
+        await handleSwitchDevice('video', selectedVideoId);
+      } catch {
+        setMediaSettingsOpen(true);
+      }
+      return;
+    }
     const next = !camEnabled;
     setCamEnabled(next);
     rawCameraStreamRef.current?.getVideoTracks().forEach((t) => {
@@ -808,33 +971,6 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     const next = !volumeBoost;
     setVolumeBoost(next);
     localStorage.setItem('nw-meet-boost', String(next));
-  };
-
-  const handleSwitchDevice = async (kind: 'audio' | 'video', deviceId: string) => {
-    setDeviceMenu(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        kind === 'audio'
-          ? { audio: { deviceId: { exact: deviceId } }, video: false }
-          : { video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
-      );
-      const newTrack = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
-      if (!newTrack) return;
-
-      const raw = rawCameraStreamRef.current;
-      if (raw) {
-        const oldTracks = kind === 'audio' ? raw.getAudioTracks() : raw.getVideoTracks();
-        oldTracks.forEach((t) => {
-          raw.removeTrack(t);
-          t.stop();
-        });
-        newTrack.enabled = kind === 'audio' ? micEnabled : camEnabled;
-        raw.addTrack(newTrack);
-        applyVideoMode(blurEnabled, shieldActive, screenStreamRef.current);
-      }
-    } catch {
-      pushToast('warn', 'Não foi possível trocar de dispositivo.');
-    }
   };
 
   const handleFlipCamera = async () => {
@@ -1218,6 +1354,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
                       isLocal={p.id === selfId}
                       facingMode={facingMode}
                       volumeBoost={volumeBoost}
+                      audioOutputId={selectedOutputId}
+                      outputVolume={outputVolume}
                       watermarkEnabled={watermarkEnabled}
                       viewerWatermarkText={viewerWatermarkText}
                     />
@@ -1234,6 +1372,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
                   isLocal={screenSharer.id === selfId}
                   facingMode={facingMode}
                   volumeBoost={volumeBoost}
+                  audioOutputId={selectedOutputId}
+                  outputVolume={outputVolume}
                   watermarkEnabled={watermarkEnabled}
                   viewerWatermarkText={viewerWatermarkText}
                   spotlight
@@ -1250,6 +1390,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
                         isLocal={p.id === selfId}
                         facingMode={facingMode}
                         volumeBoost={volumeBoost}
+                        audioOutputId={selectedOutputId}
+                        outputVolume={outputVolume}
                         watermarkEnabled={watermarkEnabled}
                         viewerWatermarkText={viewerWatermarkText}
                       />
@@ -1269,6 +1411,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
                   canFlipCamera={isMobile || videoDevices.length >= 2}
                   onFlipCamera={handleFlipCamera}
                   volumeBoost={volumeBoost}
+                  audioOutputId={selectedOutputId}
+                  outputVolume={outputVolume}
                   watermarkEnabled={watermarkEnabled}
                   viewerWatermarkText={viewerWatermarkText}
                 />
@@ -1322,25 +1466,65 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
       <footer className="relative border-t border-slate-800/80 bg-[#0B0F17] shrink-0">
         {/* Device Switcher Popover (kept outside scroll container so it never clips) */}
         {deviceMenu && (
-          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-40 w-72 max-w-[calc(100vw-2rem)] bg-[#121826] border border-slate-700 rounded-xl p-2 shadow-xl space-y-1">
-            <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400">
-              {deviceMenu === 'audio' ? 'Selecionar microfone' : 'Selecionar câmera'}
-            </div>
-            {(deviceMenu === 'audio' ? audioDevices : videoDevices).map((d, idx) => (
+          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-40 w-80 max-w-[calc(100vw-2rem)] bg-[#121826] border border-slate-700 rounded-xl p-2 shadow-xl space-y-1">
+            <div className="px-2.5 py-1 flex items-center justify-between text-[11px] font-medium text-slate-400">
+              <span>{deviceMenu === 'audio' ? 'Selecionar microfone' : 'Selecionar câmera'}</span>
               <button
-                key={d.deviceId || idx}
                 type="button"
-                onClick={() => handleSwitchDevice(deviceMenu, d.deviceId)}
-                className="w-full text-left px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800 rounded-lg truncate cursor-pointer"
+                onClick={() => setDeviceMenu(null)}
+                className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                aria-label="Fechar menu"
               >
-                {d.label || `${deviceMenu === 'audio' ? 'Microfone' : 'Câmera'} ${idx + 1}`}
+                <X className="w-3.5 h-3.5" />
               </button>
-            ))}
+            </div>
+            {(deviceMenu === 'audio' ? audioDevices : videoDevices).length === 0 ? (
+              <div className="px-2.5 py-2 text-xs text-slate-400">
+                {deviceMenu === 'audio'
+                  ? 'Nenhum microfone listado ainda.'
+                  : 'Nenhuma webcam detectada neste aparelho.'}
+              </div>
+            ) : (
+              (deviceMenu === 'audio' ? audioDevices : videoDevices).map((d, idx) => {
+                const isSelected =
+                  deviceMenu === 'audio' ? d.deviceId === selectedAudioId : d.deviceId === selectedVideoId;
+                return (
+                  <button
+                    key={d.deviceId || idx}
+                    type="button"
+                    onClick={() => handleSwitchDevice(deviceMenu, d.deviceId).catch(() => {})}
+                    className={`w-full text-left px-2.5 py-2 text-xs rounded-lg truncate cursor-pointer flex items-center justify-between gap-2 ${
+                      isSelected
+                        ? 'bg-blue-600/20 text-blue-300 font-medium'
+                        : 'text-slate-200 hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {d.label || `${deviceMenu === 'audio' ? 'Microfone' : 'Câmera'} ${idx + 1}`}
+                    </span>
+                    {isSelected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                  </button>
+                );
+              })
+            )}
+            <div className="pt-1 mt-1 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setDeviceMenu(null);
+                  setMediaSettingsOpen(true);
+                }}
+                className="w-full text-left px-2.5 py-2 text-xs text-blue-400 hover:bg-slate-800 rounded-lg inline-flex items-center gap-2 font-medium cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Testar áudio, microfone e webcam...
+              </button>
+            </div>
           </div>
         )}
 
         <div className="w-full h-16 sm:h-[72px] px-3 sm:px-4 flex items-center justify-start md:justify-center gap-2 overflow-x-auto overflow-y-hidden touch-pan-x no-scrollbar">
-          {/* 1. Microphone + device chevron */}
+          {/* 1. Microphone + always-visible device chevron */}
           <div className="inline-flex items-center rounded-lg overflow-hidden shrink-0">
             <button
               type="button"
@@ -1355,19 +1539,21 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
               {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
               <span className="hidden lg:inline">{micEnabled ? 'Microfone' : 'Mudo'}</span>
             </button>
-            {audioDevices.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setDeviceMenu((m) => (m === 'audio' ? null : 'audio'))}
-                aria-label="Trocar microfone"
-                className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
-              >
-                <ChevronUp className="w-3.5 h-3.5" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                refreshMediaDevices();
+                setDeviceMenu((m) => (m === 'audio' ? null : 'audio'));
+              }}
+              aria-label="Escolher ou testar microfone"
+              title="Escolher ou testar microfone"
+              className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
           </div>
 
-          {/* 2. Camera + device chevron */}
+          {/* 2. Camera + always-visible device chevron */}
           <div className="inline-flex items-center rounded-lg overflow-hidden shrink-0">
             <button
               type="button"
@@ -1382,17 +1568,39 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
               {camEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
               <span className="hidden lg:inline">{camEnabled ? 'Câmera' : 'Sem vídeo'}</span>
             </button>
-            {videoDevices.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setDeviceMenu((m) => (m === 'video' ? null : 'video'))}
-                aria-label="Trocar câmera"
-                className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
-              >
-                <ChevronUp className="w-3.5 h-3.5" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                refreshMediaDevices();
+                setDeviceMenu((m) => (m === 'video' ? null : 'video'));
+              }}
+              aria-label="Escolher ou testar câmera"
+              title="Escolher ou testar câmera"
+              className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
           </div>
+
+          {/* 2b. Discord-Style Audio & Video Test / Device Settings */}
+          <button
+            type="button"
+            onClick={() => {
+              setDeviceMenu(null);
+              refreshMediaDevices();
+              setMediaSettingsOpen(true);
+            }}
+            aria-label="Configurar e testar áudio e vídeo"
+            title="Configurar e testar microfone, som e webcam"
+            className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              mediaSettingsOpen
+                ? 'bg-blue-600 text-white'
+                : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span className="hidden xl:inline">Áudio e Vídeo</span>
+          </button>
 
           {/* 3. Background Blur */}
           <button
@@ -1548,6 +1756,30 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
           </button>
         </div>
       </footer>
+
+      {/* Discord-Style Audio, Microphone & Webcam Settings + Live Test Modal */}
+      {mediaSettingsOpen && (
+        <MediaSettingsModal
+          localStream={rawCameraStreamRef.current}
+          audioDevices={audioDevices}
+          audioOutputDevices={audioOutputDevices}
+          videoDevices={videoDevices}
+          selectedAudioId={selectedAudioId}
+          selectedOutputId={selectedOutputId}
+          selectedVideoId={selectedVideoId}
+          micEnabled={micEnabled}
+          camEnabled={camEnabled}
+          outputVolume={outputVolume}
+          onSelectAudioInput={(id) => handleSwitchDevice('audio', id)}
+          onSelectAudioOutput={(id) => setSelectedOutputId(id)}
+          onSelectVideoInput={(id) => handleSwitchDevice('video', id)}
+          onChangeOutputVolume={(vol) => setOutputVolume(vol)}
+          onRequestMic={() => handleSwitchDevice('audio', selectedAudioId)}
+          onRequestCam={() => handleSwitchDevice('video', selectedVideoId)}
+          onRefreshDevices={refreshMediaDevices}
+          onClose={() => setMediaSettingsOpen(false)}
+        />
+      )}
     </div>
   );
 }

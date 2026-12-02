@@ -18,6 +18,8 @@ interface VideoTileProps {
   canFlipCamera?: boolean;
   onFlipCamera?: () => void;
   volumeBoost: boolean;
+  audioOutputId?: string;
+  outputVolume?: number;
   watermarkEnabled: boolean;
   viewerWatermarkText: string;
   spotlight?: boolean;
@@ -31,6 +33,8 @@ export function VideoTile({
   canFlipCamera = false,
   onFlipCamera,
   volumeBoost,
+  audioOutputId = '',
+  outputVolume = 1,
   watermarkEnabled,
   viewerWatermarkText,
   spotlight = false,
@@ -71,6 +75,22 @@ export function VideoTile({
       videoEl.removeEventListener('resize', checkOrientation);
     };
   }, [stream, hasVideo, participant.screenSharing]);
+
+  // Apply chosen output volume & audio sink (speaker/headset) on remote streams
+  useEffect(() => {
+    if (isLocal) return;
+    const clampedVol = Math.min(1, Math.max(0, outputVolume));
+    const applySink = (el: HTMLMediaElement | null) => {
+      if (!el) return;
+      el.volume = clampedVol;
+      const sinkEl = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> };
+      if (audioOutputId && typeof sinkEl.setSinkId === 'function') {
+        sinkEl.setSinkId(audioOutputId).catch(() => {});
+      }
+    };
+    applySink(videoRef.current);
+    applySink(boostedAudioRef.current);
+  }, [isLocal, audioOutputId, outputVolume, stream]);
 
   // Active speaker audio-level detector
   useEffect(() => {

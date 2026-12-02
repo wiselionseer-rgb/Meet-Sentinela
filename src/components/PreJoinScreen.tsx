@@ -109,8 +109,8 @@ export function PreJoinScreen({
         return;
       }
 
-      const openStream = async (exactFacing: boolean) => {
-        const videoConstraint: boolean | MediaTrackConstraints = camEnabled
+      const openStream = async (exactFacing: boolean, wantAudio: boolean, wantVideo: boolean) => {
+        const videoConstraint: boolean | MediaTrackConstraints = wantVideo
           ? {
               ...(videoDeviceId
                 ? { deviceId: { exact: videoDeviceId } }
@@ -121,17 +121,34 @@ export function PreJoinScreen({
           : false;
 
         return navigator.mediaDevices.getUserMedia({
-          audio: micEnabled ? (audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true) : false,
+          audio: wantAudio ? (audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true) : false,
           video: videoConstraint,
         });
       };
 
+      let stream: MediaStream | null = null;
+      let warningMsg: string | null = null;
+
       try {
-        let stream: MediaStream;
         try {
-          stream = await openStream(!videoDeviceId && facingMode === 'environment');
+          stream = await openStream(!videoDeviceId && facingMode === 'environment', micEnabled, camEnabled);
         } catch {
-          stream = await openStream(false);
+          if (camEnabled && micEnabled) {
+            // Try relaxed facingMode first, then gracefully fall back to audio-only (e.g. desktop PC without webcam)
+            try {
+              stream = await openStream(false, true, true);
+            } catch {
+              try {
+                stream = await openStream(false, true, false);
+                warningMsg = 'Nenhuma webcam encontrada — seu microfone está ativo e pronto para a chamada.';
+              } catch {
+                stream = await openStream(false, false, true);
+                warningMsg = 'Microfone indisponível no momento — apenas a câmera está ativa.';
+              }
+            }
+          } else {
+            stream = await openStream(false, micEnabled, camEnabled);
+          }
         }
 
         if (cancelled) {
@@ -140,15 +157,27 @@ export function PreJoinScreen({
         }
         previewStreamRef.current = stream;
         if (previewVideoRef.current) {
-          previewVideoRef.current.srcObject = stream;
+          previewVideoRef.current.srcObject = stream.getVideoTracks().length > 0 ? stream : null;
         }
-        setMediaWarning(null);
-
-        const devices = await navigator.mediaDevices.enumerateDevices();
+        setMediaWarning(warningMsg);
+      } catch {
         if (!cancelled) {
-          setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
-          setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+          setMediaWarning(
+            'Não foi possível acessar a câmera ou o microfone. Você pode entrar mesmo assim e configurar na sala.'
+          );
+        }
+      } finally {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          if (!cancelled) {
+            setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
+            setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
+          }
+        } catch {
+          // ignore
+        }
 
+        if (!cancelled && stream) {
           // Phase 2: Deep post-permission audit now that hardware device labels, sensors, and ICE are unlocked
           const deepReport = await runDeviceSecurityAudit({
             roomId,
@@ -164,12 +193,6 @@ export function PreJoinScreen({
               deepReport
             ).catch(() => {});
           }
-        }
-      } catch {
-        if (!cancelled) {
-          setMediaWarning(
-            'Não foi possível acessar a câmera ou o microfone. Você ainda pode entrar para assistir e ouvir.'
-          );
         }
       }
     };
