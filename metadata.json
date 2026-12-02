@@ -1,0 +1,6 @@
+{
+  "name": "Sentinela Meet",
+  "description": "Videochamadas privadas com criptografia ponta a ponta, verificação de integridade do aparelho, detecção de captura de tela e quadro colaborativo.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
