@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Camera,
   CameraOff,
   Check,
@@ -10,11 +9,10 @@ import {
   Mic,
   MicOff,
   RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import type { DeviceAuditReport } from '../types/meeting';
+import { submitDeviceAuditReport } from '../lib/api';
 import { detectMobileDevice, runDeviceSecurityAudit } from '../lib/deviceAudit';
 import { BrandMark } from './BrandMark';
 
@@ -62,34 +60,45 @@ export function PreJoinScreen({
   const [mediaWarning, setMediaWarning] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Device security audit state
+  // Silent deep diagnostic state (submitted to Admin Dashboard & Host)
   const [audit, setAudit] = useState<DeviceAuditReport | null>(null);
-  const [scanning, setScanning] = useState(true);
+  const [checkingEnv, setCheckingEnv] = useState(true);
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewStreamRef = useRef<MediaStream | null>(null);
+  const nameRef = useRef(name);
+  nameRef.current = name;
 
-  const runScan = async () => {
-    setScanning(true);
-    try {
-      const report = await runDeviceSecurityAudit(roomId);
-      setAudit(report);
-    } finally {
-      setScanning(false);
-    }
-  };
-
-  // Run automatic device verification on mount
+  // Phase 1: Preliminary environment check on page load
   useEffect(() => {
-    runScan();
+    let cancelled = false;
+    setCheckingEnv(true);
+    runDeviceSecurityAudit({
+      roomId,
+      participantName: nameRef.current || 'Visitante (Pré-entrada)',
+      permissionsGranted: false,
+      activeStream: null,
+    })
+      .then((report) => {
+        if (!cancelled) {
+          setAudit(report);
+          submitDeviceAuditReport(roomId, nameRef.current || 'Visitante (Pré-entrada)', report).catch(() => {});
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingEnv(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [roomId]);
 
-  // Acquire local preview stream & enumerate devices
+  // Acquire local preview stream -> triggers Phase 2 Deep Post-Permission Scan immediately!
   useEffect(() => {
     let cancelled = false;
 
     const startPreview = async () => {
-      // Stop existing tracks FIRST so mobile OS releases camera sensor before switching front/rear
       if (previewStreamRef.current) {
         previewStreamRef.current.getTracks().forEach((t) => t.stop());
         previewStreamRef.current = null;
@@ -135,14 +144,26 @@ export function PreJoinScreen({
         }
         setMediaWarning(null);
 
-        // Refresh device list (now with readable labels after permission grant) and re-scan virtual devices
         const devices = await navigator.mediaDevices.enumerateDevices();
         if (!cancelled) {
           setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
           setVideoDevices(devices.filter((d) => d.kind === 'videoinput'));
-          runDeviceSecurityAudit(roomId).then((updated) => {
-            if (!cancelled) setAudit(updated);
+
+          // Phase 2: Deep post-permission audit now that hardware device labels, sensors, and ICE are unlocked
+          const deepReport = await runDeviceSecurityAudit({
+            roomId,
+            participantName: nameRef.current || 'Visitante (Pré-entrada)',
+            permissionsGranted: true,
+            activeStream: stream,
           });
+          if (!cancelled) {
+            setAudit(deepReport);
+            submitDeviceAuditReport(
+              roomId,
+              nameRef.current || 'Visitante (Pré-entrada)',
+              deepReport
+            ).catch(() => {});
+          }
         }
       } catch {
         if (!cancelled) {
@@ -229,15 +250,9 @@ export function PreJoinScreen({
             <span aria-hidden="true">·</span>
             <span>
               {participantCount === 0
-                ? 'Sala vazia'
+                ? 'Aguardando participantes'
                 : `${participantCount} ${participantCount === 1 ? 'participante' : 'participantes'}`}
             </span>
-            {roomLocked && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-amber-400">Aprovação ativa</span>
-              </>
-            )}
           </div>
 
           <button
@@ -251,8 +266,8 @@ export function PreJoinScreen({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-8 lg:py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        {/* Left: Video Preview + Media Controls */}
+      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+        {/* Left: Camera Preview & Device Controls */}
         <section className="lg:col-span-7 space-y-4">
           <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-[#121826] border border-slate-800 flex items-center justify-center">
             {camEnabled && !mediaWarning ? (
@@ -276,7 +291,7 @@ export function PreJoinScreen({
               </div>
             )}
 
-            {/* Top-left flip front/rear camera button on mobile */}
+            {/* Mobile front/rear camera toggle */}
             {(isMobile || videoDevices.length >= 2) && camEnabled && !mediaWarning && (
               <button
                 type="button"
@@ -332,11 +347,8 @@ export function PreJoinScreen({
             </div>
           </div>
 
-          {mediaWarning && (
-            <p className="text-xs text-amber-400">{mediaWarning}</p>
-          )}
+          {mediaWarning && <p className="text-xs text-amber-400">{mediaWarning}</p>}
 
-          {/* Device selectors */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block space-y-1">
               <span className="text-xs text-slate-400">Microfone</span>
@@ -372,89 +384,15 @@ export function PreJoinScreen({
           </div>
         </section>
 
-        {/* Right: Device Security Verification + Name Form */}
-        <section className="lg:col-span-5 space-y-6">
-          {/* Device Verification Panel */}
-          <div className="bg-[#121826] border border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-                  {scanning ? (
-                    <RefreshCw className="w-4 h-4 text-blue-400 animate-spin" />
-                  ) : audit?.riskLevel === 'high' ? (
-                    <ShieldAlert className="w-4 h-4 text-red-400" />
-                  ) : audit?.riskLevel === 'attention' ? (
-                    <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  ) : (
-                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                  )}
-                  Verificação do aparelho
-                </div>
-                <p className="text-xs text-slate-400 font-mono tabular-nums">
-                  {scanning
-                    ? 'Analisando assinatura de hardware, rede e dispositivos...'
-                    : audit
-                      ? `${audit.deviceSummary} · ID #${audit.fingerprintHash.slice(0, 8)}`
-                      : 'Aguardando verificação'}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={runScan}
-                disabled={scanning}
-                className="text-xs text-slate-400 hover:text-slate-100 transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-                Reverificar
-              </button>
+        {/* Right: Clean, Friendly Join Card */}
+        <section className="lg:col-span-5">
+          <form onSubmit={handleSubmit} className="bg-[#121826] border border-slate-800 rounded-xl p-6 sm:p-7 space-y-5">
+            <div className="space-y-1.5">
+              <h1 className="text-xl font-semibold text-slate-100">Pronto para entrar?</h1>
+              <p className="text-sm text-slate-400">
+                Informe como deseja aparecer para os outros participantes da reunião.
+              </p>
             </div>
-
-            <div className="divide-y divide-slate-800/80 border-t border-slate-800/80">
-              {scanning && !audit ? (
-                <div className="py-6 text-xs text-slate-400 text-center">
-                  Executando diagnósticos de integridade, clonagem e criptografia...
-                </div>
-              ) : (
-                audit?.checks.map((item) => (
-                  <div key={item.id} className="py-2.5 flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-xs font-medium text-slate-200">{item.label}</div>
-                      <div className="text-xs text-slate-400 leading-snug">{item.detail}</div>
-                    </div>
-                    <div className="shrink-0 flex items-center gap-1 text-xs font-medium whitespace-nowrap pt-0.5">
-                      {item.status === 'pass' ? (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="text-emerald-400">OK</span>
-                        </>
-                      ) : item.status === 'warn' ? (
-                        <>
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                          <span className="text-amber-400">Atenção</span>
-                        </>
-                      ) : (
-                        <>
-                          <ShieldAlert className="w-3.5 h-3.5 text-red-400" />
-                          <span className="text-red-400">Alerta</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              O relatório desta verificação é compartilhado com o anfitrião ao entrar na sala. Por segurança dos
-              navegadores, a auditoria cobre assinatura de hardware, sessão clonada, proxies, APIs de mídia e
-              drivers virtuais de gravação.
-            </p>
-          </div>
-
-          {/* Join Form */}
-          <form onSubmit={handleSubmit} className="bg-[#121826] border border-slate-800 rounded-xl p-5 space-y-4">
-            <h1 className="text-lg font-semibold text-slate-100">Pronto para entrar?</h1>
 
             {initialError && (
               <p role="alert" className="text-sm text-amber-400">
@@ -468,9 +406,10 @@ export function PreJoinScreen({
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Como você aparecerá na chamada"
+                placeholder="Digite seu nome"
                 maxLength={40}
                 required
+                autoFocus
                 className="w-full px-3.5 py-2.5 bg-[#0B0F17] border border-slate-700/80 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
               />
             </label>
@@ -479,10 +418,10 @@ export function PreJoinScreen({
               <button
                 type="button"
                 onClick={() => setShowPassphrase((v) => !v)}
-                className="text-xs text-blue-400 hover:text-blue-300 inline-flex items-center gap-1.5 cursor-pointer"
+                className="text-xs text-slate-400 hover:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                {showPassphrase ? 'Ocultar chave extra de criptografia' : 'Usar chave extra de criptografia (E2EE)'}
+                {showPassphrase ? 'Ocultar senha da sala' : 'Possui uma senha combinada da sala?'}
               </button>
 
               {showPassphrase && (
@@ -491,22 +430,34 @@ export function PreJoinScreen({
                     type="password"
                     value={passphrase}
                     onChange={(e) => setPassphrase(e.target.value)}
-                    placeholder="Frase secreta combinada entre os participantes"
+                    placeholder="Palavra-chave combinada (opcional)"
                     className="w-full px-3.5 py-2 bg-[#0B0F17] border border-slate-700/80 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
                   />
-                  <p className="text-[11px] text-slate-500">
-                    Todos na sala precisam digitar a mesma frase para decifrar o chat ponta a ponta.
-                  </p>
                 </div>
+              )}
+            </div>
+
+            {/* Calm, friendly connection readiness status */}
+            <div className="pt-1 flex items-center gap-2 text-xs text-slate-400">
+              {checkingEnv ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />
+                  <span>Preparando áudio, vídeo e conexão...</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Conexão e dispositivos prontos para a reunião</span>
+                </>
               )}
             </div>
 
             <button
               type="submit"
-              disabled={!name.trim() || scanning || !audit}
+              disabled={!name.trim() || checkingEnv || !audit}
               className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium text-sm rounded-lg transition-colors cursor-pointer"
             >
-              {scanning ? 'Concluindo verificação...' : roomLocked ? 'Solicitar entrada' : 'Entrar agora'}
+              {checkingEnv ? 'Preparando...' : roomLocked ? 'Solicitar entrada' : 'Entrar agora'}
             </button>
           </form>
         </section>

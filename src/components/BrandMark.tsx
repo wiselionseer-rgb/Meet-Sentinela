@@ -15,13 +15,11 @@ export function BrandMark({ compact = false }: BrandMarkProps) {
         className="shrink-0"
       >
         <rect x="1" y="1" width="26" height="26" rx="7" fill="#121826" stroke="#2563EB" strokeWidth="1.5" />
+        <rect x="6.5" y="9.5" width="10.5" height="9" rx="2.2" stroke="#60A5FA" strokeWidth="1.6" />
         <path
-          d="M14 6.5L20 9.2V14.2C20 17.9 17.4 20.9 14 22C10.6 20.9 8 17.9 8 14.2V9.2L14 6.5Z"
-          stroke="#60A5FA"
-          strokeWidth="1.6"
-          strokeLinejoin="round"
+          d="M17.5 12.2L21.5 10V18L17.5 15.8V12.2Z"
+          fill="#3B82F6"
         />
-        <circle cx="14" cy="13.8" r="2.2" fill="#3B82F6" />
       </svg>
       <span className={`${compact ? 'text-base' : 'text-lg'} font-semibold tracking-tight text-slate-100`}>
         Sentinela Meet

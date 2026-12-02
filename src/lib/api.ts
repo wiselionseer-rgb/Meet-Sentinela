@@ -1,3 +1,5 @@
+import type { AdminDashboardData, DeviceAuditReport } from '../types/meeting';
+
 // Typed REST API client with in-memory Bearer token management (no localStorage auth tokens)
 
 let sessionTokenInMemory: string | null = null;
@@ -82,7 +84,8 @@ export function validateRoom(roomId: string): Promise<{
 
 export function checkDeviceWithServer(
   roomId: string,
-  fingerprintHash: string
+  fingerprintHash: string,
+  participantName = 'Visitante'
 ): Promise<{
   serverObservedNetworkId: string;
   proxyDetected: boolean;
@@ -93,6 +96,27 @@ export function checkDeviceWithServer(
 }> {
   return requestJson('/api/device-check', {
     method: 'POST',
-    body: JSON.stringify({ roomId, fingerprintHash }),
+    body: JSON.stringify({ roomId, fingerprintHash, participantName }),
+  });
+}
+
+export function submitDeviceAuditReport(
+  roomId: string,
+  participantName: string,
+  audit: DeviceAuditReport
+): Promise<{ ok: boolean }> {
+  return requestJson('/api/device-audit-report', {
+    method: 'POST',
+    body: JSON.stringify({ roomId, participantName, audit }),
+  });
+}
+
+export function fetchAdminAudit(): Promise<AdminDashboardData> {
+  return requestJson<AdminDashboardData>('/api/admin/audit');
+}
+
+export function clearAdminAudit(): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>('/api/admin/audit', {
+    method: 'DELETE',
   });
 }

@@ -5,8 +5,8 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import type {
+  AdminDeviceRecord,
   DeviceAuditReport,
   EncryptedChatMessage,
   ParticipantInfo,
@@ -25,10 +25,13 @@ const ROOM_ALPHABET = 'abcdefghijkmnpqrstuvwxyz23456789';
 const ROOM_ID_REGEX = /^[a-z2-9]{3}-[a-z2-9]{4}-[a-z2-9]{3}-[a-z2-9]{10}$/;
 const MAX_PARTICIPANTS = 8;
 const MAX_BOARD_ELEMENTS = 20_000;
+const MAX_AUDIT_RECORDS = 300;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const BOARD_DIR = path.resolve(process.cwd(), 'data', 'boards');
+const DATA_ROOT = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+const BOARD_DIR = path.resolve(DATA_ROOT, 'boards');
+const AUDIT_LOG_FILE = path.resolve(DATA_ROOT, 'audit-log.json');
 
-// Safe optional board directory creation
+// Safe optional data directory creation
 try {
   fs.mkdirSync(BOARD_DIR, { recursive: true });
 } catch {
@@ -227,6 +230,171 @@ interface RoomState {
 }
 
 const rooms = new Map<string, RoomState>();
+
+// ---------- Admin Audit Log Persistence ----------
+let adminRecords: AdminDeviceRecord[] = [];
+const globalRecentEvents: SecurityEvent[] = [];
+
+function loadAuditLogFromDisk(): void {
+  try {
+    if (fs.existsSync(AUDIT_LOG_FILE)) {
+      const raw = fs.readFileSync(AUDIT_LOG_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        adminRecords = parsed.slice(-MAX_AUDIT_RECORDS) as AdminDeviceRecord[];
+      }
+    }
+  } catch {
+    adminRecords = [];
+  }
+}
+
+function saveAuditLogToDisk(): void {
+  try {
+    const tmp = `${AUDIT_LOG_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(adminRecords.slice(-MAX_AUDIT_RECORDS)), 'utf8');
+    fs.renameSync(tmp, AUDIT_LOG_FILE);
+  } catch {
+    // Keep in-memory state if filesystem is read-only
+  }
+}
+
+loadAuditLogFromDisk();
+
+function sanitizeAuditReport(raw: unknown, networkId: string): DeviceAuditReport {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const checksRaw = Array.isArray(obj.checks) ? obj.checks.slice(0, 14) : [];
+  const validCategories = ['clone', 'tracking', 'capture', 'crypto', 'malware', 'hardware'];
+  const checks = checksRaw
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+    .map((c) => ({
+      id: String(c.id || '').slice(0, 40),
+      label: String(c.label || '').slice(0, 90),
+      category: (validCategories.includes(String(c.category))
+        ? String(c.category)
+        : 'clone') as DeviceAuditReport['checks'][number]['category'],
+      status: (['pass', 'warn', 'alert'].includes(String(c.status))
+        ? String(c.status)
+        : 'warn') as DeviceAuditReport['checks'][number]['status'],
+      detail: String(c.detail || '').slice(0, 260),
+    }));
+
+  const virtualDevices = Array.isArray(obj.virtualDevices)
+    ? obj.virtualDevices.slice(0, 12).map((d) => String(d).slice(0, 90))
+    : [];
+  const injectedSources = Array.isArray(obj.injectedSources)
+    ? obj.injectedSources.slice(0, 12).map((d) => String(d).slice(0, 90))
+    : [];
+  const tamperedApis = Array.isArray(obj.tamperedApis)
+    ? obj.tamperedApis.slice(0, 12).map((d) => String(d).slice(0, 60))
+    : [];
+
+  const passedCount = checks.filter((c) => c.status === 'pass').length;
+  const warnCount = checks.filter((c) => c.status === 'warn').length;
+  const alertCount = checks.filter((c) => c.status === 'alert').length;
+  const riskLevel = alertCount > 0 ? 'high' : warnCount > 0 ? 'attention' : 'safe';
+
+  return {
+    fingerprintHash:
+      String(obj.fingerprintHash || 'UNKNOWN')
+        .replace(/[^A-Fa-f0-9]/g, '')
+        .slice(0, 32) || 'UNKNOWN',
+    deviceSummary: String(obj.deviceSummary || 'Navegador').slice(0, 90),
+    browserName: String(obj.browserName || 'Navegador').slice(0, 32),
+    osName: String(obj.osName || 'Sistema').slice(0, 32),
+    isMobile: Boolean(obj.isMobile),
+    riskLevel,
+    checks,
+    passedCount,
+    warnCount,
+    alertCount,
+    permissionsGranted: Boolean(obj.permissionsGranted),
+    deepScanCompleted: Boolean(obj.deepScanCompleted),
+    virtualDevices,
+    injectedSources,
+    tamperedApis,
+    gpuRenderer: String(obj.gpuRenderer || '').slice(0, 80),
+    hardwareCores: Number.isFinite(Number(obj.hardwareCores)) ? Number(obj.hardwareCores) : 0,
+    serverObservedNetworkId: networkId,
+    proxyDetected: Boolean(obj.proxyDetected),
+    clonedSessionDetected: Boolean(obj.clonedSessionDetected),
+    e2eeSupported: Boolean(obj.e2eeSupported),
+    insertableStreamsSupported: Boolean(obj.insertableStreamsSupported),
+    scannedAt: typeof obj.scannedAt === 'number' ? obj.scannedAt : Date.now(),
+  };
+}
+
+function upsertAdminRecord(
+  roomId: string,
+  participantName: string,
+  role: 'host' | 'guest',
+  stage: 'prejoin' | 'in_call',
+  audit: DeviceAuditReport
+): AdminDeviceRecord {
+  const now = Date.now();
+  const keyMatch = adminRecords.find(
+    (r) =>
+      r.roomId === roomId &&
+      r.audit.fingerprintHash === audit.fingerprintHash &&
+      now - r.lastSeenAt < 6 * 60 * 60 * 1000
+  );
+
+  if (keyMatch) {
+    keyMatch.participantName = participantName || keyMatch.participantName;
+    if (role === 'host') keyMatch.role = 'host';
+    if (stage === 'in_call') keyMatch.stage = 'in_call';
+    keyMatch.audit = audit;
+    keyMatch.lastSeenAt = now;
+    saveAuditLogToDisk();
+    return keyMatch;
+  }
+
+  const record: AdminDeviceRecord = {
+    id: crypto.randomUUID(),
+    roomId,
+    participantName: participantName || 'Visitante',
+    role,
+    stage,
+    connectedAt: now,
+    lastSeenAt: now,
+    audit,
+    liveAlertCount: 0,
+    liveAlerts: [],
+  };
+  adminRecords.push(record);
+  if (adminRecords.length > MAX_AUDIT_RECORDS) {
+    adminRecords.splice(0, adminRecords.length - MAX_AUDIT_RECORDS);
+  }
+  saveAuditLogToDisk();
+  return record;
+}
+
+function appendAdminAlert(roomId: string, fingerprintHash: string, event: SecurityEvent): void {
+  globalRecentEvents.push(event);
+  if (globalRecentEvents.length > 200) {
+    globalRecentEvents.splice(0, globalRecentEvents.length - 200);
+  }
+  const match = [...adminRecords]
+    .reverse()
+    .find((r) => r.roomId === roomId && r.audit.fingerprintHash === fingerprintHash);
+  if (match) {
+    if (event.severity === 'critical' || event.severity === 'warn') {
+      match.liveAlertCount += 1;
+    }
+    match.liveAlerts.push({
+      type: event.type,
+      severity: event.severity,
+      message: event.message,
+      detail: event.detail,
+      timestamp: event.timestamp,
+    });
+    if (match.liveAlerts.length > 40) {
+      match.liveAlerts.splice(0, match.liveAlerts.length - 40);
+    }
+    match.lastSeenAt = Date.now();
+    saveAuditLogToDisk();
+  }
+}
 
 function getBoardFilePath(roomId: string): string | null {
   if (!verifyRoomId(roomId)) return null;
@@ -519,6 +687,62 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Persist completed pre-join / post-permission deep device audit for the Admin Dashboard
+  app.post('/api/device-audit-report', rateLimitMiddleware('device-audit', 90, 60 * 1000), smallJson, (req, res) => {
+    const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+    if (!verifyRoomId(roomId)) {
+      res.status(400).json({ error: 'Sala inválida.' });
+      return;
+    }
+    const ip = getClientIp(req);
+    const networkId = maskNetworkId(ip);
+    const name = sanitizeName(req.body?.participantName) || 'Visitante (Pré-entrada)';
+    const audit = sanitizeAuditReport(req.body?.audit, networkId);
+    upsertAdminRecord(roomId, name, 'guest', 'prejoin', audit);
+    res.json({ ok: true });
+  });
+
+  // Healthcheck for Hostinger / Docker
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+  });
+
+  // Authenticated Admin Dashboard Audit Feed
+  app.get('/api/admin/audit', rateLimitMiddleware('admin', 120, 60 * 1000), (req, res) => {
+    const token = getBearerToken(req);
+    if (!verifySessionToken(token)) {
+      res.status(401).json({ error: 'Sessão administrativa necessária.' });
+      return;
+    }
+    let activeParticipantsCount = 0;
+    let activeRoomsCount = 0;
+    for (const r of rooms.values()) {
+      if (r.clients.size > 0) {
+        activeRoomsCount += 1;
+        activeParticipantsCount += r.clients.size;
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      records: [...adminRecords].reverse(),
+      activeRoomsCount,
+      activeParticipantsCount,
+      recentEvents: [...globalRecentEvents].reverse().slice(0, 80),
+    });
+  });
+
+  app.delete('/api/admin/audit', rateLimitMiddleware('admin', 20, 60 * 1000), (req, res) => {
+    const token = getBearerToken(req);
+    if (!verifySessionToken(token)) {
+      res.status(401).json({ error: 'Sessão administrativa necessária.' });
+      return;
+    }
+    adminRecords = [];
+    globalRecentEvents.length = 0;
+    saveAuditLogToDisk();
+    res.json({ ok: true });
+  });
+
   app.get('/api/boards/:id', rateLimitMiddleware('boards', 240, 60 * 1000), (req, res) => {
     const { id } = req.params;
     if (!verifyRoomId(id)) {
@@ -566,46 +790,6 @@ async function startServer(): Promise<void> {
     let participantId: string | null = null;
     let isPending = false;
 
-    const sanitizeAudit = (raw: unknown): DeviceAuditReport => {
-      const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-      const checksRaw = Array.isArray(obj.checks) ? obj.checks.slice(0, 12) : [];
-      const checks = checksRaw
-        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-        .map((c) => ({
-          id: String(c.id || '').slice(0, 40),
-          label: String(c.label || '').slice(0, 80),
-          category: (['clone', 'tracking', 'capture', 'crypto'].includes(String(c.category))
-            ? String(c.category)
-            : 'clone') as DeviceAuditReport['checks'][number]['category'],
-          status: (['pass', 'warn', 'alert'].includes(String(c.status))
-            ? String(c.status)
-            : 'warn') as DeviceAuditReport['checks'][number]['status'],
-          detail: String(c.detail || '').slice(0, 220),
-        }));
-      const virtualDevices = Array.isArray(obj.virtualDevices)
-        ? obj.virtualDevices.slice(0, 10).map((d) => String(d).slice(0, 80))
-        : [];
-      const riskLevel =
-        obj.riskLevel === 'high' ? 'high' : obj.riskLevel === 'attention' ? 'attention' : 'safe';
-
-      return {
-        fingerprintHash: String(obj.fingerprintHash || 'UNKNOWN').replace(/[^A-Fa-f0-9]/g, '').slice(0, 32) || 'UNKNOWN',
-        deviceSummary: String(obj.deviceSummary || 'Navegador').slice(0, 80),
-        browserName: String(obj.browserName || 'Navegador').slice(0, 32),
-        osName: String(obj.osName || 'Sistema').slice(0, 32),
-        isMobile: Boolean(obj.isMobile),
-        riskLevel,
-        checks,
-        virtualDevices,
-        serverObservedNetworkId: networkId,
-        proxyDetected: Boolean(obj.proxyDetected),
-        clonedSessionDetected: Boolean(obj.clonedSessionDetected),
-        e2eeSupported: Boolean(obj.e2eeSupported),
-        insertableStreamsSupported: Boolean(obj.insertableStreamsSupported),
-        scannedAt: typeof obj.scannedAt === 'number' ? obj.scannedAt : Date.now(),
-      };
-    };
-
     const sanitizeJwk = (raw: unknown): JsonWebKey | undefined => {
       if (!raw || typeof raw !== 'object') return undefined;
       const obj = raw as Record<string, unknown>;
@@ -629,7 +813,7 @@ async function startServer(): Promise<void> {
       publicKeyJwk: JsonWebKey | undefined,
       mediaState: { micEnabled: boolean; camEnabled: boolean; blurEnabled: boolean }
     ) => {
-      const audit = sanitizeAudit(rawAudit);
+      const audit = sanitizeAuditReport(rawAudit, networkId);
       // Real-time fingerprint clone check on admission
       let cloneFound: ConnectedClient | null = null;
       for (const existing of room.clients.values()) {
@@ -672,6 +856,7 @@ async function startServer(): Promise<void> {
 
       room.clients.set(id, { ws, participant, networkId });
       isPending = false;
+      upsertAdminRecord(room.id, name, role, 'in_call', enrichedAudit);
 
       // Send full room snapshot to newly admitted participant
       sendJson(ws, {
@@ -876,6 +1061,7 @@ async function startServer(): Promise<void> {
           message,
           detail
         );
+        appendAdminAlert(activeRoom.id, selfClient.participant.audit.fingerprintHash, event);
         broadcastRoom(activeRoom, {
           type: 'security:event',
           event,
@@ -1083,6 +1269,7 @@ async function startServer(): Promise<void> {
 
   // ---------- Vite Dev Middleware / Static Production Files ----------
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1098,7 +1285,7 @@ async function startServer(): Promise<void> {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sentinela Meet ativo em http://0.0.0.0:${PORT}`);
+    console.log(`Servidor ativo em http://0.0.0.0:${PORT}`);
   });
 }
 

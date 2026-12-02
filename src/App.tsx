@@ -2,15 +2,20 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldAlert } from 'lucide-react';
 import { fetchSession, validateRoom, type SessionStatus } from './lib/api';
 import { HomePage } from './components/HomePage';
+import { AdminDashboard } from './components/AdminDashboard';
 import { PreJoinScreen, type PreJoinConfig } from './components/PreJoinScreen';
 import { CallRoom } from './components/CallRoom';
 import { BrandMark } from './components/BrandMark';
 
 type RouteState =
   | { view: 'home' }
+  | { view: 'admin' }
   | { view: 'room'; roomId: string };
 
 function parseRoute(pathname: string): RouteState {
+  if (pathname === '/admin' || pathname === '/admin/') {
+    return { view: 'admin' };
+  }
   const match = pathname.match(/^\/r\/([^/]+)\/?$/);
   if (match) {
     return { view: 'room', roomId: decodeURIComponent(match[1]) };
@@ -44,7 +49,6 @@ export default function App() {
     refreshSession();
   }, [refreshSession]);
 
-  // Listen to browser back/forward navigation
   useEffect(() => {
     const onPopState = () => {
       setRoute(parseRoute(window.location.pathname));
@@ -63,6 +67,13 @@ export default function App() {
     refreshSession();
   }, [refreshSession]);
 
+  const navigateAdmin = useCallback(() => {
+    window.history.pushState({}, '', '/admin');
+    setRoute({ view: 'admin' });
+    setJoinConfig(null);
+    setLeftState({ left: false });
+  }, []);
+
   const navigateRoom = useCallback((roomId: string) => {
     window.history.pushState({}, '', `/r/${encodeURIComponent(roomId)}`);
     setRoute({ view: 'room', roomId });
@@ -70,7 +81,6 @@ export default function App() {
     setLeftState({ left: false });
   }, []);
 
-  // Validate HMAC-signed room link whenever entering a /r/:id route
   useEffect(() => {
     if (route.view !== 'room') {
       setRoomCheckState('idle');
@@ -94,11 +104,32 @@ export default function App() {
     };
   }, [route]);
 
+  if (route.view === 'admin') {
+    if (!session) {
+      return (
+        <div className="min-h-screen bg-[#0B0F17] flex items-center justify-center text-slate-400 text-sm">
+          Carregando painel...
+        </div>
+      );
+    }
+    if (!session.authenticated) {
+      return (
+        <HomePage
+          session={session}
+          onSessionChange={refreshSession}
+          onOpenRoom={navigateRoom}
+          onOpenAdmin={navigateAdmin}
+        />
+      );
+    }
+    return <AdminDashboard onBackHome={navigateHome} onOpenRoom={navigateRoom} />;
+  }
+
   if (route.view === 'home') {
     if (!session) {
       return (
         <div className="min-h-screen bg-[#0B0F17] flex items-center justify-center text-slate-400 text-sm">
-          Carregando Sentinela Meet...
+          Carregando...
         </div>
       );
     }
@@ -107,6 +138,7 @@ export default function App() {
         session={session}
         onSessionChange={refreshSession}
         onOpenRoom={navigateRoom}
+        onOpenAdmin={navigateAdmin}
       />
     );
   }
@@ -115,7 +147,7 @@ export default function App() {
   if (roomCheckState === 'checking' || roomCheckState === 'idle') {
     return (
       <div className="min-h-screen bg-[#0B0F17] flex items-center justify-center text-slate-400 text-sm">
-        Validando assinatura do link da reunião...
+        Preparando sala de reunião...
       </div>
     );
   }
@@ -159,7 +191,7 @@ export default function App() {
             <div className="space-y-2">
               <h1 className="text-xl font-semibold text-slate-100">Você saiu da reunião</h1>
               <p className="text-sm text-slate-400">
-                {leftState.reason || 'Sua conexão criptografada foi encerrada com segurança.'}
+                {leftState.reason || 'A chamada foi encerrada com sucesso.'}
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-3">

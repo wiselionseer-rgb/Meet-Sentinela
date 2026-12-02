@@ -1,0 +1,17 @@
+services:
+  sentinela-meet:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      TEAM_PASSWORD: ${TEAM_PASSWORD}
+      APP_SECRET: ${APP_SECRET}
+      DATA_DIR: /app/data
+    volumes:
+      - sentinela_data:/app/data
+
+volumes:
+  sentinela_data:

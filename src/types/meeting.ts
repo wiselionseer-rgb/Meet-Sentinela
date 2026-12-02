@@ -1,6 +1,12 @@
 export type SecurityCheckStatus = 'pass' | 'warn' | 'alert';
 
-export type SecurityCheckCategory = 'clone' | 'tracking' | 'capture' | 'crypto';
+export type SecurityCheckCategory =
+  | 'clone'
+  | 'tracking'
+  | 'capture'
+  | 'crypto'
+  | 'malware'
+  | 'hardware';
 
 export interface DeviceCheckItem {
   id: string;
@@ -18,13 +24,48 @@ export interface DeviceAuditReport {
   isMobile: boolean;
   riskLevel: 'safe' | 'attention' | 'high';
   checks: DeviceCheckItem[];
+  passedCount: number;
+  warnCount: number;
+  alertCount: number;
+  permissionsGranted: boolean;
+  deepScanCompleted: boolean;
   virtualDevices: string[];
+  injectedSources: string[];
+  tamperedApis: string[];
+  gpuRenderer: string;
+  hardwareCores: number;
   serverObservedNetworkId: string;
   proxyDetected: boolean;
   clonedSessionDetected: boolean;
   e2eeSupported: boolean;
   insertableStreamsSupported: boolean;
   scannedAt: number;
+}
+
+export interface AdminDeviceRecord {
+  id: string;
+  roomId: string;
+  participantName: string;
+  role: 'host' | 'guest';
+  stage: 'prejoin' | 'in_call';
+  connectedAt: number;
+  lastSeenAt: number;
+  audit: DeviceAuditReport;
+  liveAlertCount: number;
+  liveAlerts: {
+    type: SecurityEventType;
+    severity: 'info' | 'warn' | 'critical';
+    message: string;
+    detail?: string;
+    timestamp: number;
+  }[];
+}
+
+export interface AdminDashboardData {
+  records: AdminDeviceRecord[];
+  activeRoomsCount: number;
+  activeParticipantsCount: number;
+  recentEvents: SecurityEvent[];
 }
 
 export interface ParticipantInfo {
