@@ -85,7 +85,7 @@ export function AdminDashboard({ onBackHome, onOpenRoom, onLogout }: AdminDashbo
   const handleQuickCreateRoom = async () => {
     setCreatingRoom(true);
     try {
-      const room = await createRoom(false);
+      const room = await createRoom(true);
       onOpenRoom(room.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao criar sala.');

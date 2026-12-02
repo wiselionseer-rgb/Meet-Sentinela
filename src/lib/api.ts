@@ -86,7 +86,7 @@ export async function loginAdmin(password: string): Promise<void> {
   setSessionToken(res.token);
 }
 
-export async function createRoom(locked = false): Promise<{ id: string; hostToken: string; locked: boolean }> {
+export async function createRoom(locked = true): Promise<{ id: string; hostToken: string; locked: boolean }> {
   const res = await requestJson<{ id: string; hostToken: string; locked: boolean }>('/api/rooms', {
     method: 'POST',
     body: JSON.stringify({ locked }),

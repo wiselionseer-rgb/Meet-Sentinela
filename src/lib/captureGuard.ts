@@ -184,12 +184,12 @@ export function startCaptureGuard(
         'Tela protegida enquanto o navegador está em segundo plano'
       );
       if (isMobile) {
-        emitThrottled('mobile-visibility-hidden', 8000, {
-          alertType: 'window_capture_blur',
-          severity: 'warn',
-          message: `${participantName} saiu da tela protegida no celular`,
+        emitThrottled('mobile-visibility-hidden', 5000, {
+          alertType: 'screen_recording',
+          severity: 'critical',
+          message: `Tela suspensa ou barra de gravação acionada no celular de ${participantName}`,
           detail:
-            'A aba foi para segundo plano ou alternou de aplicativo (comum ao acionar gravadores externos ou captura no celular).',
+            'O celular abriu um painel externo, alternou de aplicativo ou acionou o gravador de tela do sistema. A tela foi ocultada automaticamente.',
         });
       }
     } else {
@@ -197,17 +197,78 @@ export function startCaptureGuard(
       if (hiddenStartedAt) {
         const elapsed = Date.now() - hiddenStartedAt;
         hiddenStartedAt = 0;
-        if (isMobile && elapsed >= 400 && elapsed <= 18000) {
-          emitThrottled('mobile-return-from-overlay', 10000, {
+        if (isMobile && elapsed >= 400 && elapsed <= 20000) {
+          emitThrottled('mobile-return-from-overlay', 8000, {
             alertType: 'screen_recording',
             severity: 'warn',
             message: `${participantName} retornou após abrir painel/app externo (${(elapsed / 1000).toFixed(1)}s)`,
             detail:
-              'Verifique se o participante iniciou um gravador de tela ou ferramenta externa durante o afastamento.',
+              'Verifique se o participante iniciou um gravador de tela ou captura externa durante o afastamento.',
           });
         }
       }
     }
+  };
+
+  // 2b. Mobile Pagehide + 3-Finger Screenshot Gesture + Top-Edge Quick Settings / Control Center Swipe
+  let topEdgeTouchAt = 0;
+
+  const handleTouchStart = (e: TouchEvent) => {
+    if (!isMobile || options.shouldSuppressFocusAlert?.()) return;
+    if (e.touches.length >= 3) {
+      options.onPrivacyCurtainChange?.(true, 'Gesto de captura de tela com 3 dedos bloqueado');
+      window.setTimeout(() => {
+        if (document.hasFocus() && document.visibilityState === 'visible') {
+          options.onPrivacyCurtainChange?.(false);
+        }
+      }, 2800);
+      emitThrottled('mobile-3finger-screenshot', 4000, {
+        alertType: 'screenshot_key',
+        severity: 'critical',
+        message: `Tentativa de print com 3 dedos detectada no celular de ${participantName}`,
+        detail: 'Gesto multitoque típico de captura de tela no Android interceptado; cortina preta acionada.',
+      });
+      return;
+    }
+    const first = e.touches[0];
+    if (first && first.clientY <= 56) {
+      topEdgeTouchAt = Date.now();
+    }
+  };
+
+  const handleSystemTouchCancel = () => {
+    if (!isMobile || options.shouldSuppressFocusAlert?.()) return;
+    const fromTopEdge = topEdgeTouchAt > 0 && Date.now() - topEdgeTouchAt < 2500;
+    topEdgeTouchAt = 0;
+    if (fromTopEdge) {
+      options.onPrivacyCurtainChange?.(
+        true,
+        'Barra de notificações ou Central de Controle aberta no celular'
+      );
+      window.setTimeout(() => {
+        if (document.hasFocus() && document.visibilityState === 'visible') {
+          options.onPrivacyCurtainChange?.(false);
+        }
+      }, 2600);
+      emitThrottled('mobile-top-shade-cancel', 6000, {
+        alertType: 'screen_recording',
+        severity: 'critical',
+        message: `Painel superior / possível gravador aberto no celular de ${participantName}`,
+        detail:
+          'Deslize na borda superior interrompido pelo sistema operacional (comum ao abrir o gravador de tela ou print pelo painel rápido).',
+      });
+    }
+  };
+
+  const handlePageHide = () => {
+    if (!isMobile || options.shouldSuppressFocusAlert?.()) return;
+    options.onPrivacyCurtainChange?.(true, 'Tela protegida enquanto o navegador está suspenso');
+    emitThrottled('mobile-pagehide', 5000, {
+      alertType: 'screen_recording',
+      severity: 'critical',
+      message: `Navegador suspenso ou sobreposto no celular de ${participantName}`,
+      detail: 'Evento de suspensão do sistema operacional detectado durante a chamada.',
+    });
   };
 
   // 3. Mobile VisualViewport System Recording Bar / Split-Screen Heuristic
@@ -322,6 +383,9 @@ export function startCaptureGuard(
   window.addEventListener('keyup', handleKeyEvent, true);
   window.addEventListener('blur', handleWindowBlur);
   window.addEventListener('focus', handleWindowFocus);
+  window.addEventListener('pagehide', handlePageHide);
+  window.addEventListener('touchstart', handleTouchStart, { passive: true, capture: true });
+  window.addEventListener('touchcancel', handleSystemTouchCancel, { passive: true, capture: true });
   document.addEventListener('visibilitychange', handleVisibilityChange);
   document.addEventListener('enterpictureinpicture', handlePip, true);
   window.visualViewport?.addEventListener('resize', handleViewportResize);
@@ -338,6 +402,9 @@ export function startCaptureGuard(
     window.removeEventListener('keyup', handleKeyEvent, true);
     window.removeEventListener('blur', handleWindowBlur);
     window.removeEventListener('focus', handleWindowFocus);
+    window.removeEventListener('pagehide', handlePageHide);
+    window.removeEventListener('touchstart', handleTouchStart, true);
+    window.removeEventListener('touchcancel', handleSystemTouchCancel, true);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     document.removeEventListener('enterpictureinpicture', handlePip, true);
     window.visualViewport?.removeEventListener('resize', handleViewportResize);

@@ -19,7 +19,7 @@ export function HomePage({ session, onSessionChange, onOpenRoom, onOpenAdmin }: 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [joinInput, setJoinInput] = useState('');
-  const [lockOnCreate, setLockOnCreate] = useState(false);
+  const [lockOnCreate, setLockOnCreate] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const formStartRef = useRef<HTMLInputElement | null>(null);

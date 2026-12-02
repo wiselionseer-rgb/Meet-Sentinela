@@ -149,6 +149,13 @@ function hmacBase32(input: string, length: number): string {
   return out;
 }
 
+function safeEqualHex(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || a.length === 0) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
 function generateRoomId(): string {
   const bytes = crypto.randomBytes(10);
   let raw = '';
@@ -287,6 +294,7 @@ interface ConnectedClient {
   ws: WebSocket;
   participant: ParticipantInfo;
   networkId: string;
+  alertSecret: string;
 }
 
 interface PendingClient {
@@ -304,6 +312,7 @@ interface RoomState {
   clients: Map<string, ConnectedClient>;
   pendingGuests: Map<string, PendingClient>;
   events: SecurityEvent[];
+  recentAlertIds: Map<string, number>;
   boardElements: Map<string, WhiteboardElement>;
   e2eeRoomSalt: string;
 }
@@ -521,17 +530,90 @@ function getOrCreateRoom(roomId: string): RoomState {
   if (!room) {
     room = {
       id: roomId,
-      locked: false,
+      locked: true,
       createdAt: Date.now(),
       clients: new Map(),
       pendingGuests: new Map(),
       events: [],
+      recentAlertIds: new Map(),
       boardElements: loadBoardFromDisk(roomId),
       e2eeRoomSalt: crypto.createHmac('sha256', APP_SECRET).update(`e2ee:${roomId}`).digest('hex'),
     };
     rooms.set(roomId, room);
   }
   return room;
+}
+
+const ALLOWED_SECURITY_EVENT_TYPES = new Set<SecurityEventType>([
+  'join',
+  'leave',
+  'screenshot_key',
+  'screen_recording',
+  'window_capture_blur',
+  'virtual_device',
+  'devtools_open',
+  'clone_detected',
+  'tracking_anomaly',
+  'room_locked',
+  'participant_kicked',
+]);
+
+function emitSecurityAlert(
+  room: RoomState,
+  client: ConnectedClient,
+  raw: {
+    alertId?: unknown;
+    alertType?: unknown;
+    severity?: unknown;
+    message?: unknown;
+    detail?: unknown;
+  }
+): SecurityEvent | null {
+  const now = Date.now();
+  // Prune old deduplication IDs (> 60s)
+  if (room.recentAlertIds.size > 200) {
+    for (const [k, ts] of room.recentAlertIds) {
+      if (now - ts > 60_000) room.recentAlertIds.delete(k);
+    }
+  }
+  const alertId = typeof raw.alertId === 'string' ? raw.alertId.trim().slice(0, 64) : '';
+  if (alertId) {
+    const seenAt = room.recentAlertIds.get(alertId);
+    if (seenAt && now - seenAt < 60_000) {
+      return null;
+    }
+    room.recentAlertIds.set(alertId, now);
+  }
+
+  const candidateType = String(raw.alertType || 'window_capture_blur') as SecurityEventType;
+  const alertType: SecurityEventType = ALLOWED_SECURITY_EVENT_TYPES.has(candidateType)
+    ? candidateType
+    : 'window_capture_blur';
+  const severity: 'info' | 'warn' | 'critical' =
+    raw.severity === 'critical' ? 'critical' : raw.severity === 'warn' ? 'warn' : 'info';
+  const message = String(raw.message || 'Atividade suspeita de captura detectada').slice(0, 180);
+  const detail = typeof raw.detail === 'string' ? raw.detail.slice(0, 280) : undefined;
+
+  if (severity === 'critical' || severity === 'warn') {
+    client.participant.alertCount += 1;
+  }
+
+  const event = recordRoomEvent(
+    room,
+    client.participant.id,
+    client.participant.name,
+    alertType,
+    severity,
+    message,
+    detail
+  );
+  appendAdminAlert(room.id, client.participant.audit.fingerprintHash, event);
+  broadcastRoom(room, {
+    type: 'security:event',
+    event,
+    participant: client.participant,
+  });
+  return event;
 }
 
 function sanitizeName(name: unknown): string {
@@ -746,7 +828,7 @@ async function startServer(): Promise<void> {
     res.json({ authenticated: true, role: 'admin', userName: 'Administrador', token });
   });
 
-  // Both registered users and admins can generate meeting links
+  // Both registered users and admins can generate meeting links (mandatory host approval enabled by default)
   app.post('/api/rooms', rateLimitMiddleware('rooms', 30, 60 * 1000), smallJson, (req, res) => {
     const parsed = parseSessionToken(getBearerToken(req));
     if (!parsed) {
@@ -755,9 +837,7 @@ async function startServer(): Promise<void> {
     }
     const id = generateRoomId();
     const room = getOrCreateRoom(id);
-    if (typeof req.body?.locked === 'boolean') {
-      room.locked = req.body.locked;
-    }
+    room.locked = typeof req.body?.locked === 'boolean' ? req.body.locked : true;
     const hostToken = signHostToken(id);
     res.status(201).json({ id, hostToken, locked: room.locked });
   });
@@ -772,7 +852,7 @@ async function startServer(): Promise<void> {
     res.json({
       id,
       participantCount: existing ? existing.clients.size : 0,
-      locked: existing ? existing.locked : false,
+      locked: existing ? existing.locked : true,
       maxParticipants: MAX_PARTICIPANTS,
     });
   });
@@ -846,6 +926,35 @@ async function startServer(): Promise<void> {
     const audit = sanitizeAuditReport(req.body?.audit, networkId);
     upsertAdminRecord(roomId, name, 'guest', 'prejoin', audit);
     res.json({ ok: true });
+  });
+
+  // Reliable HTTP keepalive fallback for mobile security alerts when OS pauses WebSocket
+  app.post('/api/security-alert', rateLimitMiddleware('security-alert', 60, 60 * 1000), smallJson, (req, res) => {
+    const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+    const participantId = typeof req.body?.participantId === 'string' ? req.body.participantId : '';
+    const alertSecret = typeof req.body?.alertSecret === 'string' ? req.body.alertSecret : '';
+    if (!verifyRoomId(roomId) || !participantId || !alertSecret) {
+      res.status(400).json({ error: 'Dados de alerta inválidos.' });
+      return;
+    }
+    const room = rooms.get(roomId);
+    const client = room?.clients.get(participantId);
+    if (!room || !client) {
+      res.status(404).json({ error: 'Participante não encontrado na sala.' });
+      return;
+    }
+    if (!safeEqualHex(client.alertSecret, alertSecret)) {
+      res.status(403).json({ error: 'Assinatura de alerta inválida.' });
+      return;
+    }
+    const event = emitSecurityAlert(room, client, {
+      alertId: req.body?.alertId,
+      alertType: req.body?.alertType,
+      severity: req.body?.severity,
+      message: req.body?.message,
+      detail: req.body?.detail,
+    });
+    res.json({ ok: true, deduplicated: event === null });
   });
 
   // Healthcheck for Hostinger / Docker
@@ -939,164 +1048,166 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 512 * 1024 });
 
+  const sanitizeJwk = (raw: unknown): JsonWebKey | undefined => {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const obj = raw as Record<string, unknown>;
+    if (obj.kty !== 'EC' || obj.crv !== 'P-256' || typeof obj.x !== 'string' || typeof obj.y !== 'string') {
+      return undefined;
+    }
+    return {
+      kty: 'EC',
+      crv: 'P-256',
+      x: obj.x.slice(0, 128),
+      y: obj.y.slice(0, 128),
+    };
+  };
+
+  const admitParticipant = (
+    room: RoomState,
+    targetWs: WebSocket,
+    targetNetworkId: string,
+    id: string,
+    name: string,
+    role: 'host' | 'guest',
+    rawAudit: DeviceAuditReport,
+    publicKeyJwk: JsonWebKey | undefined,
+    mediaState: { micEnabled: boolean; camEnabled: boolean; blurEnabled: boolean }
+  ) => {
+    const audit = sanitizeAuditReport(rawAudit, targetNetworkId);
+    // Real-time fingerprint clone check on admission
+    let cloneFound: ConnectedClient | null = null;
+    for (const existing of room.clients.values()) {
+      if (
+        existing.participant.id !== id &&
+        existing.participant.audit.fingerprintHash !== 'UNKNOWN' &&
+        existing.participant.audit.fingerprintHash === audit.fingerprintHash
+      ) {
+        cloneFound = existing;
+        break;
+      }
+    }
+
+    const enrichedAudit: DeviceAuditReport = {
+      ...audit,
+      serverObservedNetworkId: targetNetworkId,
+      clonedSessionDetected: Boolean(audit.clonedSessionDetected || cloneFound),
+      riskLevel:
+        cloneFound || audit.riskLevel === 'high'
+          ? 'high'
+          : audit.proxyDetected || audit.virtualDevices.length > 0 || audit.riskLevel === 'attention'
+            ? 'attention'
+            : 'safe',
+    };
+
+    const participant: ParticipantInfo = {
+      id,
+      name,
+      role,
+      joinedAt: Date.now(),
+      micEnabled: mediaState.micEnabled,
+      camEnabled: mediaState.camEnabled,
+      screenSharing: false,
+      blurEnabled: mediaState.blurEnabled,
+      shieldActive: false,
+      publicKeyJwk: sanitizeJwk(publicKeyJwk),
+      audit: enrichedAudit,
+      alertCount: cloneFound ? 1 : 0,
+    };
+
+    const alertSecret = crypto.randomBytes(16).toString('hex');
+    room.clients.set(id, { ws: targetWs, participant, networkId: targetNetworkId, alertSecret });
+    upsertAdminRecord(room.id, name, role, 'in_call', enrichedAudit);
+
+    // Send full room snapshot ONLY to newly admitted participant's WebSocket
+    sendJson(targetWs, {
+      type: 'room:joined',
+      selfId: id,
+      alertSecret,
+      role,
+      roomId: room.id,
+      locked: room.locked,
+      e2eeRoomSalt: room.e2eeRoomSalt,
+      participants: Array.from(room.clients.values()).map((c) => c.participant),
+      pendingGuests: role === 'host' ? Array.from(room.pendingGuests.values()).map((p) => p.guest) : [],
+      events: room.events.slice(-60),
+      boardElements: Array.from(room.boardElements.values()),
+    });
+
+    // Notify existing participants of new join + emit entry event
+    const joinEvent = recordRoomEvent(
+      room,
+      id,
+      name,
+      'join',
+      enrichedAudit.riskLevel === 'high' ? 'warn' : 'info',
+      `${name} entrou na chamada`,
+      `${enrichedAudit.deviceSummary} · ${targetNetworkId} · Verificação: ${
+        enrichedAudit.riskLevel === 'safe'
+          ? 'Íntegro'
+          : enrichedAudit.riskLevel === 'attention'
+            ? 'Atenção'
+            : 'Alerta de risco'
+      }`
+    );
+
+    broadcastRoom(
+      room,
+      {
+        type: 'participant:joined',
+        participant,
+        event: joinEvent,
+      },
+      id
+    );
+
+    // If hardware/session clone was detected, fire critical alert to the whole room
+    if (cloneFound) {
+      const cloneEvent = recordRoomEvent(
+        room,
+        id,
+        name,
+        'clone_detected',
+        'critical',
+        `Possível aparelho ou sessão clonada detectada (${name})`,
+        `Assinatura de hardware idêntica à de ${cloneFound.participant.name} (${cloneFound.networkId} ↔ ${targetNetworkId}).`
+      );
+      broadcastRoom(room, { type: 'security:event', event: cloneEvent });
+    }
+
+    // If virtual camera/audio wiretap devices were detected at join, notify room
+    if (enrichedAudit.virtualDevices.length > 0) {
+      const virtEvent = recordRoomEvent(
+        room,
+        id,
+        name,
+        'virtual_device',
+        'warn',
+        `Dispositivo virtual de captura detectado em ${name}`,
+        `Dispositivos encontrados: ${enrichedAudit.virtualDevices.join(', ')}`
+      );
+      broadcastRoom(room, { type: 'security:event', event: virtEvent });
+    }
+
+    // If proxy/tracking anomaly detected at join, notify room
+    if (enrichedAudit.proxyDetected) {
+      const trackEvent = recordRoomEvent(
+        room,
+        id,
+        name,
+        'tracking_anomaly',
+        'warn',
+        `Anomalia de rede ou proxy detectada em ${name}`,
+        `Rede ${targetNetworkId} apresentou cabeçalhos de proxy intermediário.`
+      );
+      broadcastRoom(room, { type: 'security:event', event: trackEvent });
+    }
+  };
+
   wss.on('connection', (ws, req) => {
     const clientIp = getClientIp(req);
     const networkId = maskNetworkId(clientIp);
     let activeRoom: RoomState | null = null;
     let participantId: string | null = null;
-    let isPending = false;
-
-    const sanitizeJwk = (raw: unknown): JsonWebKey | undefined => {
-      if (!raw || typeof raw !== 'object') return undefined;
-      const obj = raw as Record<string, unknown>;
-      if (obj.kty !== 'EC' || obj.crv !== 'P-256' || typeof obj.x !== 'string' || typeof obj.y !== 'string') {
-        return undefined;
-      }
-      return {
-        kty: 'EC',
-        crv: 'P-256',
-        x: obj.x.slice(0, 128),
-        y: obj.y.slice(0, 128),
-      };
-    };
-
-    const admitParticipant = (
-      room: RoomState,
-      id: string,
-      name: string,
-      role: 'host' | 'guest',
-      rawAudit: DeviceAuditReport,
-      publicKeyJwk: JsonWebKey | undefined,
-      mediaState: { micEnabled: boolean; camEnabled: boolean; blurEnabled: boolean }
-    ) => {
-      const audit = sanitizeAuditReport(rawAudit, networkId);
-      // Real-time fingerprint clone check on admission
-      let cloneFound: ConnectedClient | null = null;
-      for (const existing of room.clients.values()) {
-        if (
-          existing.participant.id !== id &&
-          existing.participant.audit.fingerprintHash !== 'UNKNOWN' &&
-          existing.participant.audit.fingerprintHash === audit.fingerprintHash
-        ) {
-          cloneFound = existing;
-          break;
-        }
-      }
-
-      const enrichedAudit: DeviceAuditReport = {
-        ...audit,
-        serverObservedNetworkId: networkId,
-        clonedSessionDetected: Boolean(audit.clonedSessionDetected || cloneFound),
-        riskLevel:
-          cloneFound || audit.riskLevel === 'high'
-            ? 'high'
-            : audit.proxyDetected || audit.virtualDevices.length > 0 || audit.riskLevel === 'attention'
-              ? 'attention'
-              : 'safe',
-      };
-
-      const participant: ParticipantInfo = {
-        id,
-        name,
-        role,
-        joinedAt: Date.now(),
-        micEnabled: mediaState.micEnabled,
-        camEnabled: mediaState.camEnabled,
-        screenSharing: false,
-        blurEnabled: mediaState.blurEnabled,
-        shieldActive: false,
-        publicKeyJwk: sanitizeJwk(publicKeyJwk),
-        audit: enrichedAudit,
-        alertCount: cloneFound ? 1 : 0,
-      };
-
-      room.clients.set(id, { ws, participant, networkId });
-      isPending = false;
-      upsertAdminRecord(room.id, name, role, 'in_call', enrichedAudit);
-
-      // Send full room snapshot to newly admitted participant
-      sendJson(ws, {
-        type: 'room:joined',
-        selfId: id,
-        role,
-        roomId: room.id,
-        locked: room.locked,
-        e2eeRoomSalt: room.e2eeRoomSalt,
-        participants: Array.from(room.clients.values()).map((c) => c.participant),
-        pendingGuests: role === 'host' ? Array.from(room.pendingGuests.values()).map((p) => p.guest) : [],
-        events: room.events.slice(-60),
-        boardElements: Array.from(room.boardElements.values()),
-      });
-
-      // Notify existing participants of new join + emit entry event
-      const joinEvent = recordRoomEvent(
-        room,
-        id,
-        name,
-        'join',
-        enrichedAudit.riskLevel === 'high' ? 'warn' : 'info',
-        `${name} entrou na chamada`,
-        `${enrichedAudit.deviceSummary} · ${networkId} · Verificação: ${
-          enrichedAudit.riskLevel === 'safe'
-            ? 'Íntegro'
-            : enrichedAudit.riskLevel === 'attention'
-              ? 'Atenção'
-              : 'Alerta de risco'
-        }`
-      );
-
-      broadcastRoom(
-        room,
-        {
-          type: 'participant:joined',
-          participant,
-          event: joinEvent,
-        },
-        id
-      );
-
-      // If hardware/session clone was detected, fire critical alert to the whole room
-      if (cloneFound) {
-        const cloneEvent = recordRoomEvent(
-          room,
-          id,
-          name,
-          'clone_detected',
-          'critical',
-          `Possível aparelho ou sessão clonada detectada (${name})`,
-          `Assinatura de hardware idêntica à de ${cloneFound.participant.name} (${cloneFound.networkId} ↔ ${networkId}).`
-        );
-        broadcastRoom(room, { type: 'security:event', event: cloneEvent });
-      }
-
-      // If virtual camera/audio wiretap devices were detected at join, notify room
-      if (enrichedAudit.virtualDevices.length > 0) {
-        const virtEvent = recordRoomEvent(
-          room,
-          id,
-          name,
-          'virtual_device',
-          'warn',
-          `Dispositivo virtual de captura detectado em ${name}`,
-          `Dispositivos encontrados: ${enrichedAudit.virtualDevices.join(', ')}`
-        );
-        broadcastRoom(room, { type: 'security:event', event: virtEvent });
-      }
-
-      // If proxy/tracking anomaly detected at join, notify room
-      if (enrichedAudit.proxyDetected) {
-        const trackEvent = recordRoomEvent(
-          room,
-          id,
-          name,
-          'tracking_anomaly',
-          'warn',
-          `Anomalia de rede ou proxy detectada em ${name}`,
-          `Rede ${networkId} apresentou cabeçalhos de proxy intermediário.`
-        );
-        broadcastRoom(room, { type: 'security:event', event: trackEvent });
-      }
-    };
 
     ws.on('message', (raw) => {
       let msg: Record<string, unknown>;
@@ -1131,7 +1242,14 @@ async function startServer(): Promise<void> {
         activeRoom = room;
         participantId = crypto.randomUUID();
         const hostToken = typeof msg.hostToken === 'string' ? msg.hostToken : undefined;
-        const isHost = verifyHostToken(roomId, hostToken) || room.clients.size === 0;
+        const sessionToken = typeof msg.sessionToken === 'string' ? msg.sessionToken : undefined;
+        const hasValidSession = Boolean(parseSessionToken(sessionToken));
+        const hasHostInRoom = Array.from(room.clients.values()).some((c) => c.participant.role === 'host');
+        // Guests NEVER bypass room.locked even if they arrive before the host
+        const isHost =
+          verifyHostToken(roomId, hostToken) ||
+          (hasValidSession && !hasHostInRoom) ||
+          (!room.locked && room.clients.size === 0);
         const role: 'host' | 'guest' = isHost ? 'host' : 'guest';
         const audit = msg.audit as DeviceAuditReport;
         const publicKeyJwk = msg.publicKeyJwk as JsonWebKey | undefined;
@@ -1141,14 +1259,14 @@ async function startServer(): Promise<void> {
           blurEnabled: Boolean(msg.blurEnabled),
         };
 
-        // If room is locked and user is not host, place in approval queue
+        // If room requires approval and user is not host, place in host approval queue
         if (room.locked && role !== 'host') {
-          isPending = true;
+          const sanitizedPendingAudit = sanitizeAuditReport(audit, networkId);
           const guest: PendingGuest = {
             id: participantId,
             name,
             requestedAt: Date.now(),
-            audit: { ...audit, serverObservedNetworkId: networkId },
+            audit: { ...sanitizedPendingAudit, serverObservedNetworkId: networkId },
           };
           room.pendingGuests.set(participantId, {
             ws,
@@ -1162,11 +1280,11 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        admitParticipant(room, participantId, name, role, audit, publicKeyJwk, mediaState);
+        admitParticipant(room, ws, networkId, participantId, name, role, audit, publicKeyJwk, mediaState);
         return;
       }
 
-      if (!activeRoom || !participantId || isPending) return;
+      if (!activeRoom || !participantId || activeRoom.pendingGuests.has(participantId)) return;
       const selfClient = activeRoom.clients.get(participantId);
       if (!selfClient) return;
 
@@ -1197,31 +1315,14 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Real-Time Security Alerts (Screenshot key, recording, virtual cam, DevTools, etc.)
+      // Real-Time Security Alerts (Screenshot key, recording, virtual cam, DevTools, mobile overlay, etc.)
       if (type === 'security:alert') {
-        const alertType = String(msg.alertType || 'window_capture_blur') as SecurityEventType;
-        const severity = msg.severity === 'critical' ? 'critical' : msg.severity === 'warn' ? 'warn' : 'info';
-        const message = String(msg.message || 'Atividade suspeita de captura detectada').slice(0, 180);
-        const detail = typeof msg.detail === 'string' ? msg.detail.slice(0, 280) : undefined;
-
-        if (severity === 'critical' || severity === 'warn') {
-          selfClient.participant.alertCount += 1;
-        }
-
-        const event = recordRoomEvent(
-          activeRoom,
-          participantId,
-          selfClient.participant.name,
-          alertType,
-          severity,
-          message,
-          detail
-        );
-        appendAdminAlert(activeRoom.id, selfClient.participant.audit.fingerprintHash, event);
-        broadcastRoom(activeRoom, {
-          type: 'security:event',
-          event,
-          participant: selfClient.participant,
+        emitSecurityAlert(activeRoom, selfClient, {
+          alertId: msg.alertId,
+          alertType: msg.alertType,
+          severity: msg.severity,
+          message: msg.message,
+          detail: msg.detail,
         });
         return;
       }
@@ -1339,6 +1440,8 @@ async function startServer(): Promise<void> {
           activeRoom.pendingGuests.delete(guestId);
           admitParticipant(
             activeRoom,
+            pending.ws,
+            pending.networkId,
             guestId,
             pending.guest.name,
             'guest',
@@ -1385,7 +1488,7 @@ async function startServer(): Promise<void> {
 
     ws.on('close', () => {
       if (!activeRoom || !participantId) return;
-      if (isPending) {
+      if (activeRoom.pendingGuests.has(participantId)) {
         activeRoom.pendingGuests.delete(participantId);
         sendToHosts(activeRoom, { type: 'guest:resolved', guestId: participantId });
         return;

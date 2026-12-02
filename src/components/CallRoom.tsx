@@ -19,6 +19,8 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  UserCheck,
+  UserX,
   Volume2,
   X,
 } from 'lucide-react';
@@ -32,7 +34,7 @@ import type {
   WhiteboardElement,
   WhiteboardTool,
 } from '../types/meeting';
-import { getHostToken } from '../lib/api';
+import { getHostToken, getSessionToken } from '../lib/api';
 import {
   acquireWakeLock,
   createVideoProcessor,
@@ -121,6 +123,7 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const [privacyCurtain, setPrivacyCurtain] = useState<{ active: boolean; reason?: string }>({ active: false });
   const [copied, setCopied] = useState(false);
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
+  const [criticalAlertBanner, setCriticalAlertBanner] = useState<SecurityEvent | null>(null);
   const [chatMessages, setChatMessages] = useState<DecryptedChatMessage[]>([]);
   const [boardElements, setBoardElements] = useState<WhiteboardElement[]>([]);
   const [remotePointers, setRemotePointers] = useState<Record<string, BoardPointer>>({});
@@ -136,6 +139,7 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const intentionalCloseRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const selfIdRef = useRef('');
+  const alertSecretRef = useRef('');
   const activeSidePanelRef = useRef(activeSidePanel);
   const boardOpenRef = useRef(boardOpen);
   const autoShieldRef = useRef(autoShieldOnAlert);
@@ -487,6 +491,7 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
               roomId,
               name: config.name,
               hostToken: getHostToken(roomId),
+              sessionToken: getSessionToken() || undefined,
               audit: config.audit,
               publicKeyJwk: cryptoIdentity?.publicKeyJwk,
               micEnabled: initialMicReady,
@@ -515,12 +520,17 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
           if (type === 'room:joined') {
             const myId = String(msg.selfId || '');
             selfIdRef.current = myId;
+            alertSecretRef.current = String(msg.alertSecret || '');
             setSelfId(myId);
             setRole(msg.role === 'host' ? 'host' : 'guest');
             setRoomLocked(Boolean(msg.locked));
             const initialParticipants = (msg.participants as ParticipantInfo[]) || [];
             setParticipants(initialParticipants);
-            setPendingGuests((msg.pendingGuests as PendingGuest[]) || []);
+            const initialPending = (msg.pendingGuests as PendingGuest[]) || [];
+            setPendingGuests(initialPending);
+            if (initialPending.length > 0) {
+              playJoinChime();
+            }
             setEvents((msg.events as SecurityEvent[]) || []);
             setBoardElements((msg.boardElements as WhiteboardElement[]) || []);
             setConnectionState('connected');
@@ -668,8 +678,10 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
               if (activeSidePanelRef.current !== 'security') {
                 setUnreadSecurityAlerts((c) => c + 1);
               }
-              // Immediately wipe any revealed ephemeral chat messages on critical capture alerts
+              // Show persistent high-visibility banner for critical capture/recording alerts
               if (secEvent.severity === 'critical') {
+                setCriticalAlertBanner(secEvent);
+                // Immediately wipe any revealed ephemeral chat messages on critical capture alerts
                 setChatMessages((prev) => prev.filter((m) => m.sealed && m.senderId !== selfIdRef.current));
               }
               // Auto-activate privacy shield on remote capture alerts if enabled
@@ -790,13 +802,41 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     const stopGuard = startCaptureGuard(
       config.name,
       (alert) => {
+        const alertId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+        // 1. Primary low-latency WebSocket dispatch
         sendWs({
           type: 'security:alert',
+          alertId,
           alertType: alert.alertType,
           severity: alert.severity,
           message: alert.message,
           detail: alert.detail,
         });
+
+        // 2. Reliable HTTP keepalive fallback (ensures delivery when mobile OS suspends WebSocket)
+        if (selfIdRef.current && alertSecretRef.current) {
+          fetch('/api/security-alert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            keepalive: true,
+            body: JSON.stringify({
+              roomId,
+              participantId: selfIdRef.current,
+              alertSecret: alertSecretRef.current,
+              alertId,
+              alertType: alert.alertType,
+              severity: alert.severity,
+              message: alert.message,
+              detail: alert.detail,
+            }),
+          }).catch(() => {
+            // Ignored if network is completely offline
+          });
+        }
       },
       {
         shouldSuppressFocusAlert: () => Date.now() < suppressBlurUntilRef.current,
@@ -1268,9 +1308,126 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
 
       {/* Main Call Stage + Side Panel */}
       <div className="relative flex-1 min-h-0 flex overflow-hidden">
-        {/* Live Toast Notifications (Join & Capture Alerts) */}
-        {toasts.length > 0 && (
+        {/* Unified Top Notification Stack: Host Entry Approvals, Critical Capture Alerts & Live Toasts */}
+        {((role === 'host' && pendingGuests.length > 0) || criticalAlertBanner || toasts.length > 0) && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-24px)] max-w-lg space-y-2 pointer-events-none">
+            {/* Floating Host Approval Requests (Accept / Reject directly on screen) */}
+            {role === 'host' &&
+              pendingGuests.map((guest) => (
+                <div
+                  key={guest.id}
+                  role="alertdialog"
+                  aria-label={`Solicitação de entrada de ${guest.name}`}
+                  className="pointer-events-auto px-4 py-3.5 rounded-xl border border-blue-500/60 bg-[#121826]/95 shadow-2xl backdrop-blur-md space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0 mt-0.5">
+                        <Lock className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-sm font-semibold text-slate-100 truncate">
+                          {guest.name} quer entrar na chamada
+                        </div>
+                        <div className="text-xs text-slate-400 truncate">
+                          {guest.audit.deviceSummary} · {guest.audit.serverObservedNetworkId}
+                        </div>
+                        <div
+                          className={`text-[11px] font-medium ${
+                            guest.audit.riskLevel === 'high'
+                              ? 'text-red-400'
+                              : guest.audit.riskLevel === 'attention'
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                          }`}
+                        >
+                          Verificação do aparelho:{' '}
+                          {guest.audit.riskLevel === 'high'
+                            ? 'Alerta de risco'
+                            : guest.audit.riskLevel === 'attention'
+                              ? 'Atenção'
+                              : 'Íntegro'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => sendWs({ type: 'host:reject-guest', guestId: guest.id })}
+                      className="px-3.5 py-2 bg-slate-800 hover:bg-red-950/80 hover:text-red-200 border border-slate-700 hover:border-red-500/50 text-slate-200 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <UserX className="w-3.5 h-3.5" />
+                      Recusar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => sendWs({ type: 'host:approve-guest', guestId: guest.id })}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      Aceitar entrada
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+            {/* Persistent Critical Capture / Screen-Recording Alert Banner */}
+            {criticalAlertBanner && (
+              <div
+                role="alert"
+                className="pointer-events-auto px-4 py-3.5 rounded-xl border border-red-500/80 bg-red-950/95 text-red-50 shadow-2xl backdrop-blur-md space-y-2.5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <ShieldAlert className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-bold uppercase tracking-wide text-red-300">
+                        Alerta de segurança em tempo real
+                      </div>
+                      <div className="text-sm font-semibold text-white leading-snug">
+                        {criticalAlertBanner.message}
+                      </div>
+                      {criticalAlertBanner.detail && (
+                        <div className="text-xs text-red-200/90 leading-snug">
+                          {criticalAlertBanner.detail}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCriticalAlertBanner(null)}
+                    aria-label="Fechar alerta crítico"
+                    className="p-1 text-red-200 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSidePanel('security');
+                      setUnreadSecurityAlerts(0);
+                      setCriticalAlertBanner(null);
+                    }}
+                    className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    Ver na Central de Segurança
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCriticalAlertBanner(null)}
+                    className="px-3 py-1.5 bg-red-900/70 hover:bg-red-900 text-red-100 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    Dispensar
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Live Toast Notifications */}
             {toasts.map((t) => (
               <div
                 key={t.id}
