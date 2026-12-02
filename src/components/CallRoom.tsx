@@ -109,7 +109,8 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const [unreadChat, setUnreadChat] = useState(0);
   const [unreadSecurityAlerts, setUnreadSecurityAlerts] = useState(0);
   const [watermarkEnabled, setWatermarkEnabled] = useState(true);
-  const [autoShieldOnAlert, setAutoShieldOnAlert] = useState(false);
+  const [autoShieldOnAlert, setAutoShieldOnAlert] = useState(true);
+  const [privacyCurtain, setPrivacyCurtain] = useState<{ active: boolean; reason?: string }>({ active: false });
   const [copied, setCopied] = useState(false);
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
   const [chatMessages, setChatMessages] = useState<DecryptedChatMessage[]>([]);
@@ -130,6 +131,7 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const activeSidePanelRef = useRef(activeSidePanel);
   const boardOpenRef = useRef(boardOpen);
   const autoShieldRef = useRef(autoShieldOnAlert);
+  const suppressBlurUntilRef = useRef(0);
 
   useEffect(() => {
     activeSidePanelRef.current = activeSidePanel;
@@ -156,25 +158,53 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     }
   }, []);
 
-  // Replace video/audio tracks across all connected RTCPeerConnections seamlessly
-  const replaceOutgoingTracks = useCallback((stream: MediaStream) => {
-    outgoingStreamRef.current = stream;
-    setLocalDisplayStream(stream);
-    const newVideoTrack = stream.getVideoTracks()[0] || null;
-    const newAudioTrack = stream.getAudioTracks()[0] || null;
+  // Replace or add video/audio tracks across all connected RTCPeerConnections (with renegotiation when adding a new track)
+  const replaceOutgoingTracks = useCallback(
+    (stream: MediaStream | null) => {
+      outgoingStreamRef.current = stream;
+      setLocalDisplayStream(stream);
+      const newVideoTrack = stream?.getVideoTracks()[0] || null;
+      const newAudioTrack = stream?.getAudioTracks()[0] || null;
 
-    for (const pc of peersRef.current.values()) {
-      const senders = pc.getSenders();
-      const videoSender = senders.find((s) => s.track?.kind === 'video');
-      const audioSender = senders.find((s) => s.track?.kind === 'audio');
-      if (videoSender && newVideoTrack) {
-        videoSender.replaceTrack(newVideoTrack).catch(() => {});
+      for (const [peerId, pc] of peersRef.current.entries()) {
+        const transceivers = pc.getTransceivers();
+        const videoSender =
+          pc.getSenders().find((s) => s.track?.kind === 'video') ||
+          transceivers.find((t) => t.receiver.track?.kind === 'video')?.sender ||
+          null;
+        const audioSender =
+          pc.getSenders().find((s) => s.track?.kind === 'audio') ||
+          transceivers.find((t) => t.receiver.track?.kind === 'audio')?.sender ||
+          null;
+
+        let needsRenegotiation = false;
+
+        if (videoSender) {
+          videoSender.replaceTrack(newVideoTrack).catch(() => {});
+        } else if (newVideoTrack && stream) {
+          pc.addTrack(newVideoTrack, stream);
+          needsRenegotiation = true;
+        }
+
+        if (audioSender && newAudioTrack) {
+          audioSender.replaceTrack(newAudioTrack).catch(() => {});
+        } else if (!audioSender && newAudioTrack && stream) {
+          pc.addTrack(newAudioTrack, stream);
+          needsRenegotiation = true;
+        }
+
+        if (needsRenegotiation && pc.signalingState === 'stable') {
+          pc.createOffer()
+            .then((offer) => pc.setLocalDescription(offer).then(() => offer))
+            .then((offer) => {
+              sendWs({ type: 'rtc:offer', targetId: peerId, payload: offer });
+            })
+            .catch(() => {});
+        }
       }
-      if (audioSender && newAudioTrack) {
-        audioSender.replaceTrack(newAudioTrack).catch(() => {});
-      }
-    }
-  }, []);
+    },
+    [sendWs]
+  );
 
   // Create/manage a WebRTC PeerConnection with a specific remote participant
   const createPeerConnection = useCallback(
@@ -199,9 +229,19 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
       };
 
       pc.ontrack = (e) => {
-        const remoteStream = e.streams[0];
-        if (remoteStream) {
-          setRemoteStreams((prev) => ({ ...prev, [peerId]: remoteStream }));
+        // Always assemble a fresh MediaStream reference from all live receivers so React & VideoTile immediately pick up renegotiated screen-share tracks
+        const tracks: MediaStreamTrack[] = [];
+        for (const receiver of pc.getReceivers()) {
+          if (receiver.track && receiver.track.readyState === 'live') {
+            tracks.push(receiver.track);
+          }
+        }
+        if (e.track && e.track.readyState === 'live' && !tracks.some((t) => t.id === e.track.id)) {
+          tracks.push(e.track);
+        }
+        const assembled = tracks.length > 0 ? new MediaStream(tracks) : e.streams[0] || null;
+        if (assembled) {
+          setRemoteStreams((prev) => ({ ...prev, [peerId]: assembled }));
         }
       };
 
@@ -234,14 +274,23 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   const applyVideoMode = useCallback(
     (nextBlur: boolean, nextShield: boolean, activeScreen: MediaStream | null) => {
       if (activeScreen) {
-        const audioTracks = rawCameraStreamRef.current?.getAudioTracks() || [];
-        const combined = new MediaStream([...activeScreen.getVideoTracks(), ...audioTracks]);
+        const screenVideoTracks = activeScreen.getVideoTracks();
+        screenVideoTracks.forEach((t) => {
+          t.enabled = true;
+        });
+        const micAudioTracks = rawCameraStreamRef.current?.getAudioTracks() || [];
+        const screenAudioTracks = activeScreen.getAudioTracks();
+        const audioTracks = micAudioTracks.length > 0 ? micAudioTracks : screenAudioTracks;
+        const combined = new MediaStream([...screenVideoTracks, ...audioTracks]);
         replaceOutgoingTracks(combined);
         return;
       }
 
       const raw = rawCameraStreamRef.current;
-      if (!raw) return;
+      if (!raw) {
+        replaceOutgoingTracks(null);
+        return;
+      }
 
       if (nextBlur || nextShield) {
         if (!processorRef.current && raw.getVideoTracks().length > 0) {
@@ -651,16 +700,30 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
 
     init();
 
-    // Start real-time screenshot/recording/virtual-cam/DevTools sentinel
-    const stopGuard = startCaptureGuard(config.name, (alert) => {
-      sendWs({
-        type: 'security:alert',
-        alertType: alert.alertType,
-        severity: alert.severity,
-        message: alert.message,
-        detail: alert.detail,
-      });
-    });
+    // Start real-time screenshot/recording/mobile-overlay/virtual-cam/DevTools sentinel
+    const stopGuard = startCaptureGuard(
+      config.name,
+      (alert) => {
+        sendWs({
+          type: 'security:alert',
+          alertType: alert.alertType,
+          severity: alert.severity,
+          message: alert.message,
+          detail: alert.detail,
+        });
+      },
+      {
+        shouldSuppressFocusAlert: () => Date.now() < suppressBlurUntilRef.current,
+        onPrivacyCurtainChange: (active, reason) => {
+          setPrivacyCurtain({ active, reason });
+          if (active) {
+            // Also wipe already-opened ephemeral messages from screen memory immediately
+            setChatMessages((prev) => prev.filter((m) => m.sealed));
+          }
+        },
+        getLocalAudioTrack: () => rawCameraStreamRef.current?.getAudioTracks()[0] || null,
+      }
+    );
 
     return () => {
       mounted = false;
@@ -850,10 +913,12 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
     }
 
     try {
+      suppressBlurUntilRef.current = Date.now() + 8000;
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
         video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 15 } },
         audio: true,
       });
+      suppressBlurUntilRef.current = Date.now() + 1500;
       screenStreamRef.current = displayStream;
       setScreenSharing(true);
       applyVideoMode(blurEnabled, shieldActive, displayStream);
@@ -1000,7 +1065,33 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#0B0F17] text-slate-100 flex flex-col">
+    <div className="h-screen w-screen overflow-hidden bg-[#0B0F17] text-slate-100 flex flex-col relative select-none">
+      {/* Bank-Style Instant Privacy Curtain (blacks out video & chat on blur/overlay/app-switch) */}
+      {privacyCurtain.active && (
+        <div
+          className="fixed inset-0 z-50 bg-[#05070C] flex flex-col items-center justify-center p-6 text-center"
+          role="alert"
+        >
+          <div className="max-w-sm space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-full bg-red-500/15 border border-red-500/40 flex items-center justify-center text-red-400">
+              <ShieldAlert className="w-7 h-7" />
+            </div>
+            <h2 className="text-lg font-semibold text-slate-100">Tela protegida</h2>
+            <p className="text-sm text-slate-400">
+              {privacyCurtain.reason ||
+                'O vídeo e o chat foram ocultados automaticamente por segurança.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => setPrivacyCurtain({ active: false })}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+            >
+              Retomar visualização
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar */}
       <header className="h-14 px-3 sm:px-5 border-b border-slate-800/80 bg-[#0B0F17] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
@@ -1227,11 +1318,11 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
         )}
       </div>
 
-      {/* Bottom Single-Row Control Bar */}
-      <footer className="relative h-16 sm:h-[72px] px-2 sm:px-4 border-t border-slate-800/80 bg-[#0B0F17] flex items-center justify-center gap-1.5 sm:gap-2 shrink-0">
-        {/* Device Switcher Popover */}
+      {/* Bottom Single-Row Control Bar (Horizontally Scrollable on Mobile) */}
+      <footer className="relative border-t border-slate-800/80 bg-[#0B0F17] shrink-0">
+        {/* Device Switcher Popover (kept outside scroll container so it never clips) */}
         {deviceMenu && (
-          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-40 w-72 bg-[#121826] border border-slate-700 rounded-xl p-2 shadow-xl space-y-1">
+          <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-40 w-72 max-w-[calc(100vw-2rem)] bg-[#121826] border border-slate-700 rounded-xl p-2 shadow-xl space-y-1">
             <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400">
               {deviceMenu === 'audio' ? 'Selecionar microfone' : 'Selecionar câmera'}
             </div>
@@ -1248,208 +1339,214 @@ export function CallRoom({ roomId, config, onLeave }: CallRoomProps) {
           </div>
         )}
 
-        {/* 1. Microphone + device chevron */}
-        <div className="inline-flex items-center rounded-lg overflow-hidden">
-          <button
-            type="button"
-            onClick={handleToggleMic}
-            aria-label={micEnabled ? 'Desativar microfone' : 'Ativar microfone'}
-            className={`h-10 sm:h-11 px-3 sm:px-3.5 inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              micEnabled
-                ? 'bg-[#182032] hover:bg-slate-800 text-slate-100'
-                : 'bg-red-600 hover:bg-red-500 text-white'
-            }`}
-          >
-            {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-            <span className="hidden lg:inline">{micEnabled ? 'Microfone' : 'Mudo'}</span>
-          </button>
-          {audioDevices.length > 1 && (
+        <div className="w-full h-16 sm:h-[72px] px-3 sm:px-4 flex items-center justify-start md:justify-center gap-2 overflow-x-auto overflow-y-hidden touch-pan-x no-scrollbar">
+          {/* 1. Microphone + device chevron */}
+          <div className="inline-flex items-center rounded-lg overflow-hidden shrink-0">
             <button
               type="button"
-              onClick={() => setDeviceMenu((m) => (m === 'audio' ? null : 'audio'))}
-              aria-label="Trocar microfone"
-              className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+              onClick={handleToggleMic}
+              aria-label={micEnabled ? 'Desativar microfone' : 'Ativar microfone'}
+              className={`h-10 sm:h-11 px-3 sm:px-3.5 inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                micEnabled
+                  ? 'bg-[#182032] hover:bg-slate-800 text-slate-100'
+                  : 'bg-red-600 hover:bg-red-500 text-white'
+              }`}
             >
-              <ChevronUp className="w-3.5 h-3.5" />
+              {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+              <span className="hidden lg:inline">{micEnabled ? 'Microfone' : 'Mudo'}</span>
             </button>
-          )}
-        </div>
+            {audioDevices.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setDeviceMenu((m) => (m === 'audio' ? null : 'audio'))}
+                aria-label="Trocar microfone"
+                className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
-        {/* 2. Camera + device chevron */}
-        <div className="inline-flex items-center rounded-lg overflow-hidden">
-          <button
-            type="button"
-            onClick={handleToggleCam}
-            aria-label={camEnabled ? 'Desligar câmera' : 'Ligar câmera'}
-            className={`h-10 sm:h-11 px-3 sm:px-3.5 inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              camEnabled
-                ? 'bg-[#182032] hover:bg-slate-800 text-slate-100'
-                : 'bg-red-600 hover:bg-red-500 text-white'
-            }`}
-          >
-            {camEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
-            <span className="hidden lg:inline">{camEnabled ? 'Câmera' : 'Sem vídeo'}</span>
-          </button>
-          {videoDevices.length > 1 && (
+          {/* 2. Camera + device chevron */}
+          <div className="inline-flex items-center rounded-lg overflow-hidden shrink-0">
             <button
               type="button"
-              onClick={() => setDeviceMenu((m) => (m === 'video' ? null : 'video'))}
-              aria-label="Trocar câmera"
-              className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+              onClick={handleToggleCam}
+              aria-label={camEnabled ? 'Desligar câmera' : 'Ligar câmera'}
+              className={`h-10 sm:h-11 px-3 sm:px-3.5 inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                camEnabled
+                  ? 'bg-[#182032] hover:bg-slate-800 text-slate-100'
+                  : 'bg-red-600 hover:bg-red-500 text-white'
+              }`}
             >
-              <ChevronUp className="w-3.5 h-3.5" />
+              {camEnabled ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
+              <span className="hidden lg:inline">{camEnabled ? 'Câmera' : 'Sem vídeo'}</span>
             </button>
-          )}
-        </div>
+            {videoDevices.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setDeviceMenu((m) => (m === 'video' ? null : 'video'))}
+                aria-label="Trocar câmera"
+                className="h-10 sm:h-11 px-1.5 bg-[#121826] hover:bg-slate-800 text-slate-300 border-l border-slate-800 cursor-pointer"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
-        {/* 3. Background Blur */}
-        <button
-          type="button"
-          onClick={handleToggleBlur}
-          aria-label="Desfocar fundo"
-          title="Desfocar fundo"
-          className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-            blurEnabled
-              ? 'bg-blue-600 text-white'
-              : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
-          }`}
-        >
-          <Sparkles className="w-4 h-4" />
-          <span className="hidden xl:inline">Desfocar</span>
-        </button>
-
-        {/* 4. Instant Privacy Shield */}
-        <button
-          type="button"
-          onClick={handleToggleShield}
-          aria-label="Escudo de privacidade"
-          title="Escudo de privacidade (borra sua câmera imediatamente)"
-          className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-            shieldActive
-              ? 'bg-amber-600 text-white'
-              : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
-          }`}
-        >
-          <Shield className="w-4 h-4" />
-          <span className="hidden xl:inline">{shieldActive ? 'Escudo ativo' : 'Escudo'}</span>
-        </button>
-
-        {/* 5. Mobile High Volume Boost OR Desktop Screen Share */}
-        {isMobile ? (
+          {/* 3. Background Blur */}
           <button
             type="button"
-            onClick={handleToggleVolumeBoost}
-            aria-label="Volume alto"
-            title="Volume alto (+10 dB)"
-            className={`h-10 sm:h-11 px-3 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              volumeBoost
+            onClick={handleToggleBlur}
+            aria-label="Desfocar fundo"
+            title="Desfocar fundo"
+            className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              blurEnabled
                 ? 'bg-blue-600 text-white'
                 : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
             }`}
           >
-            <Volume2 className="w-4 h-4" />
+            <Sparkles className="w-4 h-4" />
+            <span className="hidden xl:inline">Desfocar</span>
           </button>
-        ) : (
+
+          {/* 4. Instant Privacy Shield */}
           <button
             type="button"
-            onClick={handleToggleScreenShare}
-            aria-label={screenSharing ? 'Parar apresentação' : 'Apresentar tela'}
-            className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              screenSharing
+            onClick={handleToggleShield}
+            aria-label="Escudo de privacidade"
+            title="Escudo de privacidade (borra sua câmera imediatamente)"
+            className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              shieldActive
+                ? 'bg-amber-600 text-white'
+                : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <Shield className="w-4 h-4" />
+            <span className="hidden xl:inline">{shieldActive ? 'Escudo ativo' : 'Escudo'}</span>
+          </button>
+
+          {/* 5a. Mobile High Volume Boost */}
+          {isMobile && (
+            <button
+              type="button"
+              onClick={handleToggleVolumeBoost}
+              aria-label="Volume alto"
+              title="Volume alto (+10 dB)"
+              className={`h-10 sm:h-11 px-3 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                volumeBoost
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
+              }`}
+            >
+              <Volume2 className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* 5b. Screen Share (Desktop & supported mobile/tablet browsers) */}
+          {typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function' && (
+            <button
+              type="button"
+              onClick={handleToggleScreenShare}
+              aria-label={screenSharing ? 'Parar apresentação' : 'Apresentar tela'}
+              title={screenSharing ? 'Parar apresentação' : 'Apresentar tela'}
+              className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                screenSharing
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
+              }`}
+            >
+              <MonitorUp className="w-4 h-4" />
+              <span className="hidden lg:inline">
+                {screenSharing ? 'Parar apresentação' : 'Apresentar tela'}
+              </span>
+            </button>
+          )}
+
+          {/* 6. Collaborative Whiteboard */}
+          <button
+            type="button"
+            onClick={() => {
+              setBoardOpen((v) => !v);
+              setBoardHasUpdates(false);
+            }}
+            aria-label="Quadro colaborativo"
+            className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              boardOpen
                 ? 'bg-blue-600 text-white'
                 : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
             }`}
           >
-            <MonitorUp className="w-4 h-4" />
-            <span className="hidden lg:inline">
-              {screenSharing ? 'Parar apresentação' : 'Apresentar tela'}
-            </span>
+            <PenTool className="w-4 h-4" />
+            <span className="hidden lg:inline">Quadro</span>
+            {boardHasUpdates && !boardOpen && (
+              <span className="w-2 h-2 rounded-full bg-blue-400" aria-label="Novos desenhos no quadro" />
+            )}
           </button>
-        )}
 
-        {/* 6. Collaborative Whiteboard */}
-        <button
-          type="button"
-          onClick={() => {
-            setBoardOpen((v) => !v);
-            setBoardHasUpdates(false);
-          }}
-          aria-label="Quadro colaborativo"
-          className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-            boardOpen
-              ? 'bg-blue-600 text-white'
-              : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
-          }`}
-        >
-          <PenTool className="w-4 h-4" />
-          <span className="hidden lg:inline">Quadro</span>
-          {boardHasUpdates && !boardOpen && (
-            <span className="w-2 h-2 rounded-full bg-blue-400" aria-label="Novos desenhos no quadro" />
-          )}
-        </button>
-
-        {/* 7. Encrypted Chat */}
-        <button
-          type="button"
-          onClick={() => {
-            setActiveSidePanel((p) => (p === 'chat' ? 'none' : 'chat'));
-            setUnreadChat(0);
-          }}
-          aria-label="Chat criptografado"
-          className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-            activeSidePanel === 'chat'
-              ? 'bg-blue-600 text-white'
-              : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" />
-          <span className="hidden lg:inline">Chat</span>
-          {unreadChat > 0 && (
-            <span className="font-mono tabular-nums text-[11px] font-semibold text-blue-300">
-              {unreadChat}
-            </span>
-          )}
-        </button>
-
-        {/* 8. Security & Device Audit Panel */}
-        <button
-          type="button"
-          onClick={() => {
-            setActiveSidePanel((p) => (p === 'security' ? 'none' : 'security'));
-            setUnreadSecurityAlerts(0);
-          }}
-          aria-label="Central de Segurança e Aparelhos"
-          className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-            activeSidePanel === 'security'
-              ? 'bg-blue-600 text-white'
-              : unreadSecurityAlerts > 0 || pendingGuests.length > 0
-                ? 'bg-red-950/80 border border-red-500/60 text-red-200'
+          {/* 7. Encrypted Chat */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSidePanel((p) => (p === 'chat' ? 'none' : 'chat'));
+              setUnreadChat(0);
+            }}
+            aria-label="Chat criptografado"
+            className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSidePanel === 'chat'
+                ? 'bg-blue-600 text-white'
                 : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
-          }`}
-        >
-          {unreadSecurityAlerts > 0 ? (
-            <ShieldAlert className="w-4 h-4 text-red-400" />
-          ) : (
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          )}
-          <span className="hidden lg:inline">Segurança</span>
-          {(unreadSecurityAlerts > 0 || pendingGuests.length > 0) && (
-            <span className="font-mono tabular-nums text-[11px] font-semibold text-red-300">
-              {unreadSecurityAlerts + pendingGuests.length}
-            </span>
-          )}
-        </button>
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span className="hidden lg:inline">Chat</span>
+            {unreadChat > 0 && (
+              <span className="font-mono tabular-nums text-[11px] font-semibold text-blue-300">
+                {unreadChat}
+              </span>
+            )}
+          </button>
 
-        {/* 9. Leave Call */}
-        <button
-          type="button"
-          onClick={handleLeaveCall}
-          aria-label="Sair da chamada"
-          className="h-10 sm:h-11 px-3.5 sm:px-4 rounded-lg bg-red-600 hover:bg-red-500 text-white inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-        >
-          <PhoneOff className="w-4 h-4" />
-          <span className="hidden sm:inline">Sair</span>
-        </button>
+          {/* 8. Security & Device Audit Panel */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSidePanel((p) => (p === 'security' ? 'none' : 'security'));
+              setUnreadSecurityAlerts(0);
+            }}
+            aria-label="Central de Segurança e Aparelhos"
+            className={`relative h-10 sm:h-11 px-3 sm:px-3.5 rounded-lg inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSidePanel === 'security'
+                ? 'bg-blue-600 text-white'
+                : unreadSecurityAlerts > 0 || pendingGuests.length > 0
+                  ? 'bg-red-950/80 border border-red-500/60 text-red-200'
+                  : 'bg-[#182032] hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            {unreadSecurityAlerts > 0 ? (
+              <ShieldAlert className="w-4 h-4 text-red-400" />
+            ) : (
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            )}
+            <span className="hidden lg:inline">Segurança</span>
+            {(unreadSecurityAlerts > 0 || pendingGuests.length > 0) && (
+              <span className="font-mono tabular-nums text-[11px] font-semibold text-red-300">
+                {unreadSecurityAlerts + pendingGuests.length}
+              </span>
+            )}
+          </button>
+
+          {/* 9. Leave Call */}
+          <button
+            type="button"
+            onClick={handleLeaveCall}
+            aria-label="Sair da chamada"
+            className="h-10 sm:h-11 px-3.5 sm:px-4 rounded-lg bg-red-600 hover:bg-red-500 text-white inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <PhoneOff className="w-4 h-4" />
+            <span className="hidden sm:inline">Sair</span>
+          </button>
+        </div>
       </footer>
     </div>
   );

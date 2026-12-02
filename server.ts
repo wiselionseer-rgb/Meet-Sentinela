@@ -32,6 +32,7 @@ const APP_ROOT = path.resolve(process.env.SENTINELA_ROOT || process.cwd());
 const DATA_ROOT = path.resolve(process.env.DATA_DIR || path.join(APP_ROOT, 'data'));
 const BOARD_DIR = path.resolve(DATA_ROOT, 'boards');
 const AUDIT_LOG_FILE = path.resolve(DATA_ROOT, 'audit-log.json');
+const USERS_FILE = path.resolve(DATA_ROOT, 'users.json');
 
 // Safe optional data directory creation
 try {
@@ -40,38 +41,102 @@ try {
   // Fallback to in-memory only if filesystem is read-only
 }
 
-// ---------- Team Password State (First-run claim + env override) ----------
-let claimedPasswordHash: { salt: string; hashHex: string } | null = null;
-
-function isEnvPasswordConfigured(): boolean {
-  return Boolean(process.env.TEAM_PASSWORD && process.env.TEAM_PASSWORD.trim().length > 0);
+// ---------- Regular User Accounts (Cannot Access Admin Area) ----------
+interface StoredUser {
+  id: string;
+  name: string;
+  email: string;
+  salt: string;
+  hashHex: string;
+  createdAt: number;
 }
 
-function needsInitialSetup(): boolean {
-  return !isEnvPasswordConfigured() && claimedPasswordHash === null;
+const usersByEmail = new Map<string, StoredUser>();
+const usersById = new Map<string, StoredUser>();
+
+function loadUsersFromDisk(): void {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return;
+    const raw = fs.readFileSync(USERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const u of parsed) {
+      if (
+        u &&
+        typeof u.id === 'string' &&
+        typeof u.name === 'string' &&
+        typeof u.email === 'string' &&
+        typeof u.salt === 'string' &&
+        typeof u.hashHex === 'string'
+      ) {
+        const user: StoredUser = {
+          id: u.id,
+          name: u.name.slice(0, 60),
+          email: u.email.toLowerCase(),
+          salt: u.salt,
+          hashHex: u.hashHex,
+          createdAt: typeof u.createdAt === 'number' ? u.createdAt : Date.now(),
+        };
+        usersByEmail.set(user.email, user);
+        usersById.set(user.id, user);
+      }
+    }
+  } catch {
+    // Ignore corrupt file; start clean in memory
+  }
+}
+
+function saveUsersToDisk(): void {
+  try {
+    fs.mkdirSync(DATA_ROOT, { recursive: true });
+    fs.writeFileSync(USERS_FILE, JSON.stringify(Array.from(usersById.values()), null, 2), 'utf8');
+  } catch {
+    // Read-only fallback
+  }
+}
+
+loadUsersFromDisk();
+
+// ---------- Admin Password State (First-run claim + env override) ----------
+let claimedAdminPasswordHash: { salt: string; hashHex: string } | null = null;
+
+function getConfiguredAdminPassword(): string {
+  return (process.env.ADMIN_PASSWORD || process.env.TEAM_PASSWORD || '').trim();
+}
+
+function isEnvAdminPasswordConfigured(): boolean {
+  return getConfiguredAdminPassword().length > 0;
+}
+
+function needsAdminInitialSetup(): boolean {
+  return !isEnvAdminPasswordConfigured() && claimedAdminPasswordHash === null;
 }
 
 function hashPasswordScrypt(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
-function verifyTeamPassword(candidate: string): boolean {
+function verifyScryptHash(password: string, salt: string, expectedHex: string): boolean {
+  const derived = Buffer.from(hashPasswordScrypt(password, salt), 'hex');
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function verifyAdminPassword(candidate: string): boolean {
   if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 256) {
     return false;
   }
-  if (isEnvPasswordConfigured()) {
-    const expected = process.env.TEAM_PASSWORD!.trim();
+  if (isEnvAdminPasswordConfigured()) {
+    const expected = getConfiguredAdminPassword();
     const a = crypto.createHash('sha256').update(candidate).digest();
     const b = crypto.createHash('sha256').update(expected).digest();
     return crypto.timingSafeEqual(a, b);
   }
-  if (!claimedPasswordHash) {
+  if (!claimedAdminPasswordHash) {
     return false;
   }
-  const derived = Buffer.from(hashPasswordScrypt(candidate, claimedPasswordHash.salt), 'hex');
-  const expected = Buffer.from(claimedPasswordHash.hashHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  return verifyScryptHash(candidate, claimedAdminPasswordHash.salt, claimedAdminPasswordHash.hashHex);
 }
 
 // ---------- HMAC Utilities ----------
@@ -105,27 +170,39 @@ function verifyRoomId(roomId: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig));
 }
 
-function signSessionToken(): string {
+type SessionRole = 'user' | 'admin';
+
+interface VerifiedSession {
+  role: SessionRole;
+  userId: string;
+}
+
+function signSessionToken(role: SessionRole, userId: string): string {
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const nonce = crypto.randomBytes(12).toString('hex');
-  const payload = `${expiresAt}.${nonce}`;
+  const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const payload = `${role}.${safeUserId}.${expiresAt}.${nonce}`;
   const sig = crypto.createHmac('sha256', APP_SECRET).update(`session:${payload}`).digest('hex');
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string | undefined): boolean {
-  if (!token || typeof token !== 'string') return false;
+function parseSessionToken(token: string | undefined): VerifiedSession | null {
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
-  const [expStr, nonce, providedSig] = parts;
+  if (parts.length !== 5) return null;
+  const [role, userId, expStr, nonce, providedSig] = parts;
+  if (role !== 'admin' && role !== 'user') return null;
+  if (!/^[a-zA-Z0-9_-]{2,40}$/.test(userId)) return null;
   const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp < Date.now() || !/^[a-f0-9]{24}$/.test(nonce)) return false;
+  if (!Number.isFinite(exp) || exp < Date.now() || !/^[a-f0-9]{24}$/.test(nonce)) return null;
   const expectedSig = crypto
     .createHmac('sha256', APP_SECRET)
-    .update(`session:${expStr}.${nonce}`)
+    .update(`session:${role}.${userId}.${expStr}.${nonce}`)
     .digest('hex');
-  if (providedSig.length !== expectedSig.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig));
+  if (providedSig.length !== expectedSig.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedSig))) return null;
+  if (role === 'user' && !usersById.has(userId)) return null;
+  return { role, userId };
 }
 
 function signHostToken(roomId: string): string {
@@ -561,52 +638,119 @@ async function startServer(): Promise<void> {
 
   // ---------- REST API ----------
   app.get('/api/session', (req, res) => {
-    const token = getBearerToken(req);
+    const parsed = parseSessionToken(getBearerToken(req));
+    const userName =
+      parsed?.role === 'admin'
+        ? 'Administrador'
+        : parsed?.role === 'user'
+        ? usersById.get(parsed.userId)?.name || 'Usuário'
+        : null;
     res.json({
-      authenticated: verifySessionToken(token),
-      needsSetup: needsInitialSetup(),
-      envConfigured: isEnvPasswordConfigured(),
+      authenticated: parsed !== null,
+      role: parsed ? parsed.role : null,
+      userName,
+      needsAdminSetup: needsAdminInitialSetup(),
+      envConfigured: isEnvAdminPasswordConfigured(),
     });
   });
 
-  // First-run one-time admin password claim when TEAM_PASSWORD env var is unset
-  app.post('/api/setup', rateLimitMiddleware('setup', 10, 15 * 60 * 1000), smallJson, (req, res) => {
-    if (!needsInitialSetup()) {
-      res.status(409).json({ error: 'A senha da equipe já foi configurada.' });
+  // Public self-registration for regular users (ALWAYS role='user', NEVER admin)
+  app.post('/api/register', rateLimitMiddleware('register', 10, 15 * 60 * 1000), smallJson, (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (rawName.length < 2 || rawName.length > 60) {
+      res.status(400).json({ error: 'Informe um nome com entre 2 e 60 caracteres.' });
       return;
     }
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail) || rawEmail.length > 120) {
+      res.status(400).json({ error: 'Informe um e-mail válido.' });
+      return;
+    }
     if (password.length < 6 || password.length > 128) {
       res.status(400).json({ error: 'Defina uma senha com pelo menos 6 caracteres.' });
       return;
     }
+    if (usersByEmail.has(rawEmail)) {
+      res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
+      return;
+    }
+    if (usersById.size >= 5000) {
+      res.status(503).json({ error: 'Limite de cadastros atingido no momento.' });
+      return;
+    }
+
     const salt = crypto.randomBytes(16).toString('hex');
-    claimedPasswordHash = {
+    const user: StoredUser = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      name: rawName,
+      email: rawEmail,
+      salt,
+      hashHex: hashPasswordScrypt(password, salt),
+      createdAt: Date.now(),
+    };
+    usersByEmail.set(user.email, user);
+    usersById.set(user.id, user);
+    saveUsersToDisk();
+
+    const token = signSessionToken('user', user.id);
+    res.status(201).json({ authenticated: true, role: 'user', userName: user.name, token });
+  });
+
+  // Regular user login (ALWAYS role='user', NEVER grants Admin access)
+  app.post('/api/user-login', rateLimitMiddleware('user-login', 10, 15 * 60 * 1000), smallJson, (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const user = usersByEmail.get(rawEmail);
+    if (!user || !verifyScryptHash(password, user.salt, user.hashHex)) {
+      res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+      return;
+    }
+    const token = signSessionToken('user', user.id);
+    res.json({ authenticated: true, role: 'user', userName: user.name, token });
+  });
+
+  // First-run one-time admin password claim when ADMIN_PASSWORD/TEAM_PASSWORD env var is unset
+  app.post('/api/setup', rateLimitMiddleware('setup', 10, 15 * 60 * 1000), smallJson, (req, res) => {
+    if (!needsAdminInitialSetup()) {
+      res.status(409).json({ error: 'A senha de administrador já foi configurada.' });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Defina uma senha de administrador com pelo menos 6 caracteres.' });
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    claimedAdminPasswordHash = {
       salt,
       hashHex: hashPasswordScrypt(password, salt),
     };
-    const token = signSessionToken();
-    res.status(201).json({ authenticated: true, token });
+    const token = signSessionToken('admin', 'admin');
+    res.status(201).json({ authenticated: true, role: 'admin', userName: 'Administrador', token });
   });
 
+  // Dedicated Admin-only login (requires ADMIN_PASSWORD / TEAM_PASSWORD)
   app.post('/api/login', rateLimitMiddleware('login', 10, 15 * 60 * 1000), smallJson, (req, res) => {
-    if (needsInitialSetup()) {
-      res.status(400).json({ error: 'Configure primeiro a senha da equipe.' });
+    if (needsAdminInitialSetup()) {
+      res.status(400).json({ error: 'Configure primeiro a senha de administrador.' });
       return;
     }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!verifyTeamPassword(password)) {
-      res.status(401).json({ error: 'Senha incorreta.' });
+    if (!verifyAdminPassword(password)) {
+      res.status(401).json({ error: 'Senha de administrador incorreta.' });
       return;
     }
-    const token = signSessionToken();
-    res.json({ authenticated: true, token });
+    const token = signSessionToken('admin', 'admin');
+    res.json({ authenticated: true, role: 'admin', userName: 'Administrador', token });
   });
 
+  // Both registered users and admins can generate meeting links
   app.post('/api/rooms', rateLimitMiddleware('rooms', 30, 60 * 1000), smallJson, (req, res) => {
-    const token = getBearerToken(req);
-    if (!verifySessionToken(token)) {
-      res.status(401).json({ error: 'Sessão expirada. Entre novamente.' });
+    const parsed = parseSessionToken(getBearerToken(req));
+    if (!parsed) {
+      res.status(401).json({ error: 'Entre na sua conta para criar uma reunião.' });
       return;
     }
     const id = generateRoomId();
@@ -709,11 +853,16 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, uptime: Math.round(process.uptime()) });
   });
 
-  // Authenticated Admin Dashboard Audit Feed
+  // Authenticated Admin Dashboard Audit Feed (STRICTLY role === 'admin')
   app.get('/api/admin/audit', rateLimitMiddleware('admin', 120, 60 * 1000), (req, res) => {
     const token = getBearerToken(req);
-    if (!verifySessionToken(token)) {
-      res.status(401).json({ error: 'Sessão administrativa necessária.' });
+    const parsed = parseSessionToken(token);
+    if (!parsed) {
+      res.status(401).json({ error: 'Login de administrador necessário.' });
+      return;
+    }
+    if (parsed.role !== 'admin') {
+      res.status(403).json({ error: 'Acesso restrito ao administrador.' });
       return;
     }
     let activeParticipantsCount = 0;
@@ -735,8 +884,13 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/admin/audit', rateLimitMiddleware('admin', 20, 60 * 1000), (req, res) => {
     const token = getBearerToken(req);
-    if (!verifySessionToken(token)) {
-      res.status(401).json({ error: 'Sessão administrativa necessária.' });
+    const parsed = parseSessionToken(token);
+    if (!parsed) {
+      res.status(401).json({ error: 'Login de administrador necessário.' });
+      return;
+    }
+    if (parsed.role !== 'admin') {
+      res.status(403).json({ error: 'Acesso restrito ao administrador.' });
       return;
     }
     adminRecords = [];

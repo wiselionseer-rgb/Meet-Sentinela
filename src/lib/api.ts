@@ -40,7 +40,9 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
 
 export interface SessionStatus {
   authenticated: boolean;
-  needsSetup: boolean;
+  role: 'admin' | 'user' | null;
+  userName: string | null;
+  needsAdminSetup: boolean;
   envConfigured: boolean;
 }
 
@@ -48,16 +50,36 @@ export function fetchSession(): Promise<SessionStatus> {
   return requestJson<SessionStatus>('/api/session');
 }
 
-export async function setupInitialPassword(password: string): Promise<void> {
-  const res = await requestJson<{ authenticated: boolean; token: string }>('/api/setup', {
+export function logoutSession(): void {
+  setSessionToken(null);
+}
+
+export async function registerUser(name: string, email: string, password: string): Promise<void> {
+  const res = await requestJson<{ authenticated: boolean; role: 'user'; token: string }>('/api/register', {
+    method: 'POST',
+    body: JSON.stringify({ name, email, password }),
+  });
+  setSessionToken(res.token);
+}
+
+export async function loginUser(email: string, password: string): Promise<void> {
+  const res = await requestJson<{ authenticated: boolean; role: 'user'; token: string }>('/api/user-login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  setSessionToken(res.token);
+}
+
+export async function setupInitialAdminPassword(password: string): Promise<void> {
+  const res = await requestJson<{ authenticated: boolean; role: 'admin'; token: string }>('/api/setup', {
     method: 'POST',
     body: JSON.stringify({ password }),
   });
   setSessionToken(res.token);
 }
 
-export async function loginTeam(password: string): Promise<void> {
-  const res = await requestJson<{ authenticated: boolean; token: string }>('/api/login', {
+export async function loginAdmin(password: string): Promise<void> {
+  const res = await requestJson<{ authenticated: boolean; role: 'admin'; token: string }>('/api/login', {
     method: 'POST',
     body: JSON.stringify({ password }),
   });

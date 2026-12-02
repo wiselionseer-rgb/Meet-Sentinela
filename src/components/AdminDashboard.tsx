@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Download,
+  LogOut,
   Monitor,
   Plus,
   RefreshCw,
@@ -21,6 +22,7 @@ import { BrandMark } from './BrandMark';
 interface AdminDashboardProps {
   onBackHome: () => void;
   onOpenRoom: (roomId: string) => void;
+  onLogout?: () => void;
 }
 
 const CATEGORY_LABELS: Record<SecurityCheckCategory, string> = {
@@ -49,7 +51,7 @@ function formatTimeBr(ts: number): string {
   });
 }
 
-export function AdminDashboard({ onBackHome, onOpenRoom }: AdminDashboardProps) {
+export function AdminDashboard({ onBackHome, onOpenRoom, onLogout }: AdminDashboardProps) {
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -237,6 +239,17 @@ export function AdminDashboard({ onBackHome, onOpenRoom }: AdminDashboardProps) 
               <Plus className="w-3.5 h-3.5" />
               Nova reunião
             </button>
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title="Sair do modo administrador"
+                className="p-2 text-slate-400 hover:text-slate-100 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
+                aria-label="Sair do modo administrador"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </header>

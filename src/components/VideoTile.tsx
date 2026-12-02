@@ -40,11 +40,22 @@ export function VideoTile({
   const [isPortrait, setIsPortrait] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
-  // Attach video stream and detect portrait vs landscape orientation
+  const hasVideo = Boolean(
+    stream &&
+      stream.getVideoTracks().some((t) => t.readyState === 'live' && (t.enabled || participant.screenSharing)) &&
+      (participant.camEnabled || participant.screenSharing)
+  );
+
+  // Attach video stream, force playback, and detect portrait vs landscape orientation
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
-    videoEl.srcObject = stream;
+    if (videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+    }
+    if (stream) {
+      videoEl.play().catch(() => {});
+    }
 
     const checkOrientation = () => {
       if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
@@ -59,7 +70,7 @@ export function VideoTile({
       videoEl.removeEventListener('loadedmetadata', checkOrientation);
       videoEl.removeEventListener('resize', checkOrientation);
     };
-  }, [stream]);
+  }, [stream, hasVideo, participant.screenSharing]);
 
   // Active speaker audio-level detector
   useEffect(() => {
@@ -151,12 +162,6 @@ export function VideoTile({
     };
   }, [isLocal, stream, volumeBoost]);
 
-  const hasVideo = Boolean(
-    stream &&
-      stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) &&
-      (participant.camEnabled || participant.screenSharing)
-  );
-
   const initials = participant.name
     .trim()
     .split(/\s+/)
@@ -179,33 +184,30 @@ export function VideoTile({
               : 'border-slate-800'
         }`}
       >
-        {hasVideo ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted={isLocal}
-            disablePictureInPicture
-            className={`w-full h-full object-contain bg-black ${shouldMirror ? '-scale-x-100' : ''}`}
-          />
-        ) : (
-          <>
-            {/* Keep hidden video element for remote audio playback when camera is off */}
-            {!isLocal && stream && (
-              <video ref={videoRef} autoPlay playsInline className="hidden" />
-            )}
-            <div className="w-full h-full flex flex-col items-center justify-center gap-3 bg-[#121826]">
-              <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-xl sm:text-2xl font-semibold text-blue-300">
-                {initials}
-              </div>
-              {participant.shieldActive && (
-                <span className="text-xs text-blue-300 inline-flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5" />
-                  Escudo de privacidade ativo
-                </span>
-              )}
+        {/* Single persistent video element prevents srcObject loss when switching between camera, avatar, and screen share */}
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted={isLocal}
+          disablePictureInPicture
+          className={`w-full h-full object-contain bg-black ${shouldMirror ? '-scale-x-100' : ''} ${
+            hasVideo ? 'block' : 'hidden'
+          }`}
+        />
+
+        {!hasVideo && (
+          <div className="w-full h-full flex flex-col items-center justify-center gap-3 bg-[#121826]">
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-xl sm:text-2xl font-semibold text-blue-300">
+              {initials}
             </div>
-          </>
+            {participant.shieldActive && (
+              <span className="text-xs text-blue-300 inline-flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5" />
+                Escudo de privacidade ativo
+              </span>
+            )}
+          </div>
         )}
 
         {/* Hidden boosted audio element for mobile high-volume mode */}

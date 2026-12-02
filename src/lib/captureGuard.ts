@@ -8,16 +8,36 @@ export interface CaptureAlertPayload {
   detail: string;
 }
 
+export interface CaptureGuardOptions {
+  /** Returns true when an intentional browser picker (e.g. screen share) is open to avoid false alerts */
+  shouldSuppressFocusAlert?: () => boolean;
+  /** Called immediately when the call viewport should blackout like a banking app privacy curtain */
+  onPrivacyCurtainChange?: (active: boolean, reason?: string) => void;
+  /** Returns the active local microphone track to detect OS audio-capture interruption on mobile */
+  getLocalAudioTrack?: () => MediaStreamTrack | null;
+}
+
+declare global {
+  interface Window {
+    __SENTINELA_NATIVE_SECURITY__?: {
+      reportCapture: (kind: 'screenshot' | 'recording', detail?: string) => void;
+    };
+  }
+}
+
 /**
  * Monitors the active call tab for screenshot shortcuts, screen-recording triggers,
- * sudden capture-overlay focus loss, virtual capture devices added mid-call,
- * Picture-in-Picture detachment, and DevTools inspection.
+ * mobile Control Center / Quick Settings / App Switcher overlays (bank-style privacy curtain),
+ * unexpected OS microphone interruption during mobile recording, viewport bar changes,
+ * virtual capture devices added mid-call, Picture-in-Picture, DevTools, and native app bridges.
  */
 export function startCaptureGuard(
   participantName: string,
-  onAlert: (alert: CaptureAlertPayload) => void
+  onAlert: (alert: CaptureAlertPayload) => void,
+  options: CaptureGuardOptions = {}
 ): () => void {
   const lastFired = new Map<string, number>();
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
   const emitThrottled = (key: string, cooldownMs: number, payload: CaptureAlertPayload) => {
     const now = Date.now();
@@ -27,7 +47,23 @@ export function startCaptureGuard(
     onAlert(payload);
   };
 
-  // 1. Screenshot & Screen-Recording Keyboard Traps
+  // 0. Native Mobile App Bridge (Capacitor / Android FLAG_SECURE / iOS UIScreen.isCaptured)
+  window.__SENTINELA_NATIVE_SECURITY__ = {
+    reportCapture: (kind, detail) => {
+      options.onPrivacyCurtainChange?.(true, 'Proteção nativa acionada por tentativa de captura');
+      emitThrottled(`native-${kind}`, 2500, {
+        alertType: kind === 'recording' ? 'screen_recording' : 'screenshot_key',
+        severity: 'critical',
+        message:
+          kind === 'recording'
+            ? `Gravação de tela nativa detectada em ${participantName}`
+            : `Print de tela nativo detectado em ${participantName}`,
+        detail: detail || 'Evento reportado diretamente pela camada nativa do aplicativo.',
+      });
+    },
+  };
+
+  // 1. Screenshot & Screen-Recording Keyboard Traps (Desktop & External Mobile Keyboards)
   const handleKeyEvent = (e: KeyboardEvent) => {
     const key = e.key;
     const isPrintScreen = key === 'PrintScreen' || e.code === 'PrintScreen';
@@ -39,6 +75,12 @@ export function startCaptureGuard(
       ((e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c'].includes(key.toLowerCase()));
 
     if (isPrintScreen) {
+      options.onPrivacyCurtainChange?.(true, 'Tecla de captura de tela detectada');
+      window.setTimeout(() => {
+        if (document.hasFocus() && document.visibilityState === 'visible') {
+          options.onPrivacyCurtainChange?.(false);
+        }
+      }, 2200);
       emitThrottled('printscreen', 4000, {
         alertType: 'screenshot_key',
         severity: 'critical',
@@ -47,6 +89,12 @@ export function startCaptureGuard(
       });
     } else if (isMacScreenshot) {
       const isRec = key === '5';
+      options.onPrivacyCurtainChange?.(true, 'Atalho de captura/gravação detectado');
+      window.setTimeout(() => {
+        if (document.hasFocus() && document.visibilityState === 'visible') {
+          options.onPrivacyCurtainChange?.(false);
+        }
+      }, 2200);
       emitThrottled('mac-capture', 4000, {
         alertType: isRec ? 'screen_recording' : 'screenshot_key',
         severity: 'critical',
@@ -56,6 +104,12 @@ export function startCaptureGuard(
         detail: 'Atalho nativo de captura/gravação detectado no navegador.',
       });
     } else if (isWinSnip) {
+      options.onPrivacyCurtainChange?.(true, 'Ferramenta de recorte detectada');
+      window.setTimeout(() => {
+        if (document.hasFocus() && document.visibilityState === 'visible') {
+          options.onPrivacyCurtainChange?.(false);
+        }
+      }, 2200);
       emitThrottled('win-snip', 4000, {
         alertType: 'screenshot_key',
         severity: 'critical',
@@ -79,18 +133,40 @@ export function startCaptureGuard(
     }
   };
 
-  // 2. Sudden Window Blur + Quick Refocus Heuristic (OS snipping overlay / mobile screen record swipe)
+  // 2. Bank-Style Privacy Curtain + Mobile System Bar / Screen Recorder Overlay Detection
   let blurStartedAt = 0;
+  let hiddenStartedAt = 0;
+
   const handleWindowBlur = () => {
+    if (options.shouldSuppressFocusAlert?.()) return;
     blurStartedAt = Date.now();
+    // Immediately black out the video & chat when mobile Control Center / Quick Settings / overlay opens
+    options.onPrivacyCurtainChange?.(
+      true,
+      isMobile
+        ? 'Tela ocultada automaticamente ao abrir barra do sistema ou sobreposição'
+        : 'Tela ocultada enquanto a janela está fora de foco'
+    );
+    if (isMobile) {
+      emitThrottled('mobile-overlay-blur', 8000, {
+        alertType: 'screen_recording',
+        severity: 'critical',
+        message: `Barra do sistema / possível gravador de tela aberto no celular de ${participantName}`,
+        detail:
+          'O celular perdeu foco para a Central de Controle, barra de notificações ou sobreposição externa. A cortina preta de privacidade foi ativada automaticamente.',
+      });
+    }
   };
+
   const handleWindowFocus = () => {
+    options.onPrivacyCurtainChange?.(false);
     if (!blurStartedAt) return;
     const elapsed = Date.now() - blurStartedAt;
     blurStartedAt = 0;
-    // Brief overlay focus loss between 250ms and 2600ms while document remained visible is characteristic of OS capture overlays
-    if (elapsed >= 250 && elapsed <= 2600 && document.visibilityState === 'visible') {
-      emitThrottled('overlay-blur', 15000, {
+    if (options.shouldSuppressFocusAlert?.()) return;
+
+    if (!isMobile && elapsed >= 250 && elapsed <= 6000 && document.visibilityState === 'visible') {
+      emitThrottled('overlay-blur', 12000, {
         alertType: 'window_capture_blur',
         severity: 'warn',
         message: `Sobreposição externa ou perda rápida de foco em ${participantName}`,
@@ -99,7 +175,100 @@ export function startCaptureGuard(
     }
   };
 
-  // 3. Mid-Call Virtual Camera / Audio Loopback Recorder Detection
+  const handleVisibilityChange = () => {
+    if (options.shouldSuppressFocusAlert?.()) return;
+    if (document.visibilityState === 'hidden') {
+      hiddenStartedAt = Date.now();
+      options.onPrivacyCurtainChange?.(
+        true,
+        'Tela protegida enquanto o navegador está em segundo plano'
+      );
+      if (isMobile) {
+        emitThrottled('mobile-visibility-hidden', 8000, {
+          alertType: 'window_capture_blur',
+          severity: 'warn',
+          message: `${participantName} saiu da tela protegida no celular`,
+          detail:
+            'A aba foi para segundo plano ou alternou de aplicativo (comum ao acionar gravadores externos ou captura no celular).',
+        });
+      }
+    } else {
+      options.onPrivacyCurtainChange?.(false);
+      if (hiddenStartedAt) {
+        const elapsed = Date.now() - hiddenStartedAt;
+        hiddenStartedAt = 0;
+        if (isMobile && elapsed >= 400 && elapsed <= 18000) {
+          emitThrottled('mobile-return-from-overlay', 10000, {
+            alertType: 'screen_recording',
+            severity: 'warn',
+            message: `${participantName} retornou após abrir painel/app externo (${(elapsed / 1000).toFixed(1)}s)`,
+            detail:
+              'Verifique se o participante iniciou um gravador de tela ou ferramenta externa durante o afastamento.',
+          });
+        }
+      }
+    }
+  };
+
+  // 3. Mobile VisualViewport System Recording Bar / Split-Screen Heuristic
+  let baselineViewportHeight = window.visualViewport?.height || window.innerHeight;
+  let baselineViewportWidth = window.visualViewport?.width || window.innerWidth;
+
+  const handleViewportResize = () => {
+    if (!isMobile || !window.visualViewport) return;
+    const activeEl = document.activeElement;
+    const isKeyboardOpen =
+      activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+    if (isKeyboardOpen) return;
+
+    const currentH = window.visualViewport.height;
+    const currentW = window.visualViewport.width;
+    const sameOrientation = Math.abs(currentW - baselineViewportWidth) < 40;
+    const heightDrop = baselineViewportHeight - currentH;
+
+    // Recording status bar / floating recorder banner typically shrinks height by 18px-110px without orientation change
+    if (sameOrientation && heightDrop >= 18 && heightDrop <= 110) {
+      emitThrottled('mobile-recording-bar', 15000, {
+        alertType: 'screen_recording',
+        severity: 'warn',
+        message: `Alteração de barra do sistema detectada no celular de ${participantName}`,
+        detail: `A altura útil da tela reduziu ${Math.round(heightDrop)}px sem teclado ativo (padrão compatível com barra de gravação de tela ou sobreposição).`,
+      });
+    } else if (!sameOrientation || currentH > baselineViewportHeight) {
+      baselineViewportHeight = currentH;
+      baselineViewportWidth = currentW;
+    }
+  };
+
+  // 4. Mobile Unexpected Microphone Interruption (OS Screen Recorder Audio Focus Grab)
+  let monitoredAudioTrack: MediaStreamTrack | null = null;
+  const handleAudioTrackMute = () => {
+    if (!isMobile || !monitoredAudioTrack || !monitoredAudioTrack.enabled) return;
+    if (options.shouldSuppressFocusAlert?.()) return;
+    emitThrottled('mobile-audio-interrupt', 12000, {
+      alertType: 'screen_recording',
+      severity: 'critical',
+      message: `Captura de áudio/gravador de tela interferiu no microfone de ${participantName}`,
+      detail:
+        'O sistema operacional interrompeu momentaneamente o microfone da chamada (comportamento comum ao iniciar gravação de tela com áudio no celular).',
+    });
+  };
+
+  const attachAudioTrackMonitor = () => {
+    const nextTrack = options.getLocalAudioTrack?.() || null;
+    if (nextTrack === monitoredAudioTrack) return;
+    if (monitoredAudioTrack) {
+      monitoredAudioTrack.removeEventListener('mute', handleAudioTrackMute);
+    }
+    monitoredAudioTrack = nextTrack;
+    if (monitoredAudioTrack) {
+      monitoredAudioTrack.addEventListener('mute', handleAudioTrackMute);
+    }
+  };
+  attachAudioTrackMonitor();
+  const trackPollTimer = window.setInterval(attachAudioTrackMonitor, 2500);
+
+  // 5. Mid-Call Virtual Camera / Audio Loopback Recorder Detection
   let knownVirtualDevices = new Set<string>();
   scanVirtualCaptureDevices().then((list) => {
     knownVirtualDevices = new Set(list);
@@ -119,13 +288,13 @@ export function startCaptureGuard(
     }
   };
 
-  // 4. DevTools Docked Window Dimension Heuristic (desktop only)
+  // 6. DevTools Docked Window Dimension Heuristic (desktop only)
   let devtoolsAlerted = false;
   const devtoolsTimer = window.setInterval(() => {
     const widthDelta = Math.abs(window.outerWidth - window.innerWidth);
     const heightDelta = Math.abs(window.outerHeight - window.innerHeight);
     const isLikelyDockedDevtools =
-      window.outerWidth > 640 && (widthDelta > 220 || heightDelta > 260);
+      !isMobile && window.outerWidth > 640 && (widthDelta > 220 || heightDelta > 260);
     if (isLikelyDockedDevtools && !devtoolsAlerted) {
       devtoolsAlerted = true;
       emitThrottled('devtools-dim', 30000, {
@@ -139,7 +308,7 @@ export function startCaptureGuard(
     }
   }, 4000);
 
-  // 5. Picture-in-Picture Monitoring
+  // 7. Picture-in-Picture Monitoring
   const handlePip = () => {
     emitThrottled('pip', 10000, {
       alertType: 'screen_recording',
@@ -153,16 +322,25 @@ export function startCaptureGuard(
   window.addEventListener('keyup', handleKeyEvent, true);
   window.addEventListener('blur', handleWindowBlur);
   window.addEventListener('focus', handleWindowFocus);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   document.addEventListener('enterpictureinpicture', handlePip, true);
+  window.visualViewport?.addEventListener('resize', handleViewportResize);
   navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
 
   return () => {
     window.clearInterval(devtoolsTimer);
+    window.clearInterval(trackPollTimer);
+    if (monitoredAudioTrack) {
+      monitoredAudioTrack.removeEventListener('mute', handleAudioTrackMute);
+    }
+    delete window.__SENTINELA_NATIVE_SECURITY__;
     window.removeEventListener('keydown', handleKeyEvent, true);
     window.removeEventListener('keyup', handleKeyEvent, true);
     window.removeEventListener('blur', handleWindowBlur);
     window.removeEventListener('focus', handleWindowFocus);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
     document.removeEventListener('enterpictureinpicture', handlePip, true);
+    window.visualViewport?.removeEventListener('resize', handleViewportResize);
     navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
   };
 }

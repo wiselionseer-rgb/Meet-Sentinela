@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldAlert } from 'lucide-react';
-import { fetchSession, validateRoom, type SessionStatus } from './lib/api';
+import { fetchSession, logoutSession, validateRoom, type SessionStatus } from './lib/api';
 import { HomePage } from './components/HomePage';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AdminLoginGate } from './components/AdminLoginGate';
 import { PreJoinScreen, type PreJoinConfig } from './components/PreJoinScreen';
 import { CallRoom } from './components/CallRoom';
 import { BrandMark } from './components/BrandMark';
@@ -12,8 +13,13 @@ type RouteState =
   | { view: 'admin' }
   | { view: 'room'; roomId: string };
 
-function parseRoute(pathname: string): RouteState {
-  if (pathname === '/admin' || pathname === '/admin/') {
+function parseRoute(pathname: string, hash = ''): RouteState {
+  if (
+    pathname === '/admin' ||
+    pathname === '/admin/' ||
+    hash === '#admin' ||
+    hash === '#/admin'
+  ) {
     return { view: 'admin' };
   }
   const match = pathname.match(/^\/r\/([^/]+)\/?$/);
@@ -24,7 +30,9 @@ function parseRoute(pathname: string): RouteState {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<RouteState>(() => parseRoute(window.location.pathname));
+  const [route, setRoute] = useState<RouteState>(() =>
+    parseRoute(window.location.pathname, window.location.hash)
+  );
   const [session, setSession] = useState<SessionStatus | null>(null);
 
   // Room lifecycle state
@@ -41,7 +49,13 @@ export default function App() {
       const s = await fetchSession();
       setSession(s);
     } catch {
-      setSession({ authenticated: false, needsSetup: false, envConfigured: false });
+      setSession({
+        authenticated: false,
+        role: null,
+        userName: null,
+        needsAdminSetup: false,
+        envConfigured: false,
+      });
     }
   }, []);
 
@@ -50,13 +64,17 @@ export default function App() {
   }, [refreshSession]);
 
   useEffect(() => {
-    const onPopState = () => {
-      setRoute(parseRoute(window.location.pathname));
+    const syncRoute = () => {
+      setRoute(parseRoute(window.location.pathname, window.location.hash));
       setJoinConfig(null);
       setLeftState({ left: false });
     };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
   }, []);
 
   const navigateHome = useCallback(() => {
@@ -112,17 +130,25 @@ export default function App() {
         </div>
       );
     }
-    if (!session.authenticated) {
+    if (!session.authenticated || session.role !== 'admin') {
       return (
-        <HomePage
+        <AdminLoginGate
           session={session}
-          onSessionChange={refreshSession}
-          onOpenRoom={navigateRoom}
-          onOpenAdmin={navigateAdmin}
+          onAdminAuthenticated={refreshSession}
+          onBackHome={navigateHome}
         />
       );
     }
-    return <AdminDashboard onBackHome={navigateHome} onOpenRoom={navigateRoom} />;
+    return (
+      <AdminDashboard
+        onBackHome={navigateHome}
+        onOpenRoom={navigateRoom}
+        onLogout={async () => {
+          logoutSession();
+          await refreshSession();
+        }}
+      />
+    );
   }
 
   if (route.view === 'home') {
