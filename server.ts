@@ -16,7 +16,8 @@ import type {
   WhiteboardElement,
 } from './src/types/meeting.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+const RAW_PORT = process.env.PORT?.trim();
+const PORT: string | number = RAW_PORT ? (/^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT) : 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 // Ephemeral in-memory fallback for APP_SECRET so signing works immediately without hardcoded strings
@@ -27,7 +28,8 @@ const MAX_PARTICIPANTS = 8;
 const MAX_BOARD_ELEMENTS = 20_000;
 const MAX_AUDIT_RECORDS = 300;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const DATA_ROOT = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+const APP_ROOT = path.resolve(process.env.SENTINELA_ROOT || process.cwd());
+const DATA_ROOT = path.resolve(process.env.DATA_DIR || path.join(APP_ROOT, 'data'));
 const BOARD_DIR = path.resolve(DATA_ROOT, 'boards');
 const AUDIT_LOG_FILE = path.resolve(DATA_ROOT, 'audit-log.json');
 
@@ -1276,7 +1278,7 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const distDir = path.resolve(APP_ROOT, 'dist');
     app.use(express.static(distDir, { maxAge: '1y', index: false }));
     app.get('*', (_req, res) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -1284,9 +1286,19 @@ async function startServer(): Promise<void> {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Servidor ativo em http://0.0.0.0:${PORT}`);
-  });
+  if (typeof PORT === 'string') {
+    server.listen(PORT, () => {
+      console.log(`Servidor ativo no socket ${PORT}`);
+    });
+  } else if (IS_PROD) {
+    server.listen(PORT, () => {
+      console.log(`Servidor ativo na porta ${PORT}`);
+    });
+  } else {
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`Servidor ativo em http://0.0.0.0:${PORT}`);
+    });
+  }
 }
 
 startServer().catch((err) => {
